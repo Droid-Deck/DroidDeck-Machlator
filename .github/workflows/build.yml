@@ -1,0 +1,92 @@
+# Builds the Linux (glibc, aarch64) Steam compatibility tool in upstream's own cross image (linux/docker) and keeps
+# it as the artifact machlator-linux-arm64. Release and the upstream canary call this workflow.
+name: Build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: Upstream ref to build instead of BASE.env's commit
+        default: ''
+      upstream_only:
+        description: Build the ref without patches/
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      upstream_ref:
+        type: string
+        default: ''
+      upstream_only:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.upstream_ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Upstream source with patches/
+        env:
+          REF: ${{ inputs.upstream_ref }}
+          ONLY: ${{ inputs.upstream_only && '--upstream' || '' }}
+        run: bash tools/apply.sh src "$REF" $ONLY
+
+      - name: Version
+        id: version
+        env:
+          ONLY: ${{ inputs.upstream_only }}
+        run: |
+          if [ "$ONLY" = true ]; then
+            echo "version=$(sed -n 's/^ *versionName = "\([^"]*\)".*/\1/p' src/android-app/build.gradle.kts)" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$(. ./RELEASE.env && echo "$VERSION")" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Steam Cloud sync between two devices (stand-in Steam client)
+        working-directory: src
+        run: |
+          if [ -f linux/tests/cloud_test.sh ]; then sh linux/tests/cloud_test.sh; else echo "no cloud test at this ref"; fi
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Cross image (cached between runs)
+        uses: docker/build-push-action@v6
+        with:
+          context: src/linux/docker
+          tags: machlator-linux-cross:ci
+          load: true
+          cache-from: type=gha,scope=machlator-linux-cross
+          cache-to: type=gha,mode=max,scope=machlator-linux-cross
+
+      - name: Build and package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          docker run --rm -v "$PWD/src:/src" -w /src machlator-linux-cross:ci \
+            python3 linux/build_linux.py --package --version "$VERSION" -j "$(nproc)"
+          tar -tzvf src/linux/out/machlator-linux-arm64.tar.gz
+          tar -xOzf src/linux/out/machlator-linux-arm64.tar.gz machlator/version
+          (cd src/linux/out && sha256sum machlator-linux-arm64.tar.gz | tee machlator-linux-arm64.tar.gz.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: machlator-linux-arm64
+          path: |
+            src/linux/out/machlator-linux-arm64.tar.gz
+            src/linux/out/machlator-linux-arm64.tar.gz.sha256
+          if-no-files-found: error

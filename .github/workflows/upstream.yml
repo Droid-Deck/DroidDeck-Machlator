@@ -1,0 +1,55 @@
+# Daily: opens an issue when upstream releases a version newer than BASE.env's, saying which patches it already
+# carries, and builds upstream main without patches, so a runtime change that breaks the Linux host fails here
+# before it reaches a release.
+name: Upstream
+
+on:
+  schedule:
+    - cron: '41 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          source ./BASE.env
+          latest=$(gh api "repos/$MACHLATOR_REPO/releases/latest" --jq .tag_name)
+          if [ "$(printf '%s\n%s\n' "$MACHLATOR_TAG" "$latest" | sort -V | tail -n 1)" = "$MACHLATOR_TAG" ]; then
+            echo "$MACHLATOR_TAG is not older than upstream's latest release $latest"
+            exit 0
+          fi
+          title="Machlator $latest is out"
+          if gh issue list -R "$GITHUB_REPOSITORY" --state all --search "\"$title\" in:title" --json title --jq '.[].title' |
+              grep -qxF "$title"; then
+            echo "an issue for $latest exists"
+            exit 0
+          fi
+          report=$(python3 tools/bump.py "$latest" --report)
+          gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "$MACHLATOR_REPO released $latest; the tool is built from $MACHLATOR_TAG.
+
+          $report
+
+          To move: \`tools/bump.py $latest\` in a pull request, rebase any patch it reports, then run Release once it is merged."
+
+  canary:
+    uses: ./.github/workflows/build.yml
+    with:
+      upstream_ref: main
+      upstream_only: true

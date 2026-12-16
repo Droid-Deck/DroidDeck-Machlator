@@ -1,0 +1,84 @@
+# Publishes v<VERSION> (RELEASE.env) from main: the tool, its checksum, the patches it carries, and the lines that
+# pin it in DroidDeck's tools/packs/machlator/release.env.
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::Release from main only."; exit 1; }
+          version=$(. ./RELEASE.env && echo "$VERSION")
+          [[ "$version" =~ ^[0-9]+(\.[0-9]+)*-[1-9][0-9]*$ ]] || { echo "::error::VERSION $version is not <upstream>-<revision>."; exit 1; }
+          if gh release view "v$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::v$version is already released. Raise the revision in RELEASE.env."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    uses: ./.github/workflows/build.yml
+
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: machlator-linux-arm64
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          source ./BASE.env
+          (cd dist && sha256sum -c machlator-linux-arm64.tar.gz.sha256)
+          sha=$(cut -d' ' -f1 dist/machlator-linux-arm64.tar.gz.sha256)
+          {
+            echo "Machlator $MACHLATOR_TAG (https://github.com/$MACHLATOR_REPO/commit/$MACHLATOR_COMMIT) as a Steam"
+            echo "compatibility tool for arm64 Linux, built from $GITHUB_REPOSITORY@$GITHUB_SHA."
+            echo
+            echo "Patches, in order:"
+            echo
+            for p in patches/*.patch; do
+              subject=$(awk '/^Subject: /{s=$0; next} s && /^[ \t]/{s=s $0; next} s{print s; exit}' "$p" |
+                sed 's/^Subject: *\(\[[^]]*\] *\)\{0,1\}//; s/[ \t]\+/ /g')
+              echo "- $subject"
+            done
+            echo
+            echo "DroidDeck's \`tools/packs/machlator/release.env\`:"
+            echo
+            echo '```'
+            echo "MACHLATOR_VERSION=v$VERSION"
+            echo "MACHLATOR_REPO=$GITHUB_REPOSITORY"
+            echo "MACHLATOR_SHA256=$sha"
+            echo '```'
+          } > notes.md
+          gh release create "v$VERSION" dist/machlator-linux-arm64.tar.gz dist/machlator-linux-arm64.tar.gz.sha256 \
+            -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "Machlator $VERSION" --notes-file notes.md
