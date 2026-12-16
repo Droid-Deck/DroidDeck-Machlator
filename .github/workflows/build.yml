@@ -79,14 +79,14 @@ jobs:
         run: |
           docker run --rm -v "$PWD/src:/src" -w /src machlator-linux-cross:ci \
             python3 linux/build_linux.py --package --version "$VERSION" -j "$(nproc)"
-          tar -tzvf src/linux/out/machlator-linux-arm64.tar.gz
-          tar -xOzf src/linux/out/machlator-linux-arm64.tar.gz machlator/version
-          (cd src/linux/out && sha256sum machlator-linux-arm64.tar.gz | tee machlator-linux-arm64.tar.gz.sha256)
+          mkdir dist
+          cp src/linux/out/machlator-linux-arm64.tar.gz dist/
+          tar -tzvf dist/machlator-linux-arm64.tar.gz
+          tar -xOzf dist/machlator-linux-arm64.tar.gz machlator/version
+          (cd dist && sha256sum machlator-linux-arm64.tar.gz | tee machlator-linux-arm64.tar.gz.sha256)
 
       - uses: actions/upload-artifact@v4
         with:
           name: machlator-linux-arm64
-          path: |
-            src/linux/out/machlator-linux-arm64.tar.gz
-            src/linux/out/machlator-linux-arm64.tar.gz.sha256
+          path: dist/
           if-no-files-found: error
