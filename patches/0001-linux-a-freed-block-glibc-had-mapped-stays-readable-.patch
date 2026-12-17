@@ -1,4 +1,4 @@
-From 821078b572bd5beb4efd4588ec3bf52cb42ad00d Mon Sep 17 00:00:00 2001
+From 267f4cfaaab35d7b5a08e58c269f41590aaa8a90 Mon Sep 17 00:00:00 2001
 From: Kurt Himebauch <136133082+xXJSONDeruloXx@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 15:52:49 -0500
 Subject: [PATCH] linux: a freed block glibc had mapped stays readable, as on
@@ -49,7 +49,7 @@ index ced94fc..698346e 100644
      "${RUNTIME_DIR}/darwin/darwin_commoncrypto.cpp"
      "${RUNTIME_DIR}/darwin/darwin_libsystem_ext.cpp"
 diff --git a/runtime/darwin/darwin_crt.cpp b/runtime/darwin/darwin_crt.cpp
-index 55ffa0e..ceb4709 100644
+index 55ffa0e..5104aa4 100644
 --- a/runtime/darwin/darwin_crt.cpp
 +++ b/runtime/darwin/darwin_crt.cpp
 @@ -2,6 +2,7 @@
@@ -66,14 +66,14 @@ index 55ffa0e..ceb4709 100644
      reg("_calloc", &std::calloc);
 -    reg("_realloc", &std::realloc);
 -    reg("_free", &std::free);
-+    reg("_realloc", &guest_realloc);
-+    reg("_free", &guest_free);
++    reg("_realloc", &realloc_keeping_readable);
++    reg("_free", &free_keeping_readable);
      reg("_posix_memalign", &posix_memalign);
      reg("_aligned_alloc", &darwin_aligned_alloc);
      reg("_memset_pattern16", &darwin_memset_pattern16);
 diff --git a/runtime/darwin/freed_memory.cpp b/runtime/darwin/freed_memory.cpp
 new file mode 100644
-index 0000000..3ee18dc
+index 0000000..5b64e53
 --- /dev/null
 +++ b/runtime/darwin/freed_memory.cpp
 @@ -0,0 +1,113 @@
@@ -149,7 +149,7 @@ index 0000000..3ee18dc
 +
 +}  // namespace
 +
-+void guest_free(void* p) {
++void free_keeping_readable(void* p) {
 +    char* start = nullptr;
 +    size_t bytes = 0;
 +    if (!p || !mapping_of(p, &start, &bytes)) {
@@ -160,7 +160,7 @@ index 0000000..3ee18dc
 +    keep_readable(start, bytes);
 +}
 +
-+void* guest_realloc(void* p, size_t size) {
++void* realloc_keeping_readable(void* p, size_t size) {
 +    char* start = nullptr;
 +    size_t bytes = 0;
 +    const bool mapped = p && mapping_of(p, &start, &bytes);
@@ -183,8 +183,8 @@ index 0000000..3ee18dc
 +
 +#else
 +
-+void guest_free(void* p) { std::free(p); }
-+void* guest_realloc(void* p, size_t size) { return std::realloc(p, size); }
++void free_keeping_readable(void* p) { std::free(p); }
++void* realloc_keeping_readable(void* p, size_t size) { return std::realloc(p, size); }
 +size_t freed_ranges_kept() { return 0; }
 +
 +#endif
@@ -192,7 +192,7 @@ index 0000000..3ee18dc
 +}  // namespace machlator::darwin
 diff --git a/runtime/darwin/freed_memory.hpp b/runtime/darwin/freed_memory.hpp
 new file mode 100644
-index 0000000..c08deeb
+index 0000000..d1b5fbc
 --- /dev/null
 +++ b/runtime/darwin/freed_memory.hpp
 @@ -0,0 +1,20 @@
@@ -209,15 +209,15 @@ index 0000000..c08deeb
 +// DREDGE did, on its first Continue (a 256 KiB root; SIGSEGV in GC_mark_from of libmonobdwgc, 7 KiB into the range).
 +// With glibc, the range of such a block is mapped again, read-only and blank (nothing resident), and given back a
 +// minute later; other C libraries free as they do.
-+void guest_free(void* p);
-+void* guest_realloc(void* p, size_t size);
++void free_keeping_readable(void* p);
++void* realloc_keeping_readable(void* p, size_t size);
 +
 +// For tests: the ranges kept now.
 +size_t freed_ranges_kept();
 +
 +}  // namespace machlator::darwin
 diff --git a/runtime/frameworks/darwin_compat_shims.cpp b/runtime/frameworks/darwin_compat_shims.cpp
-index 21a6365..5cf379b 100644
+index 21a6365..43a5dd9 100644
 --- a/runtime/frameworks/darwin_compat_shims.cpp
 +++ b/runtime/frameworks/darwin_compat_shims.cpp
 @@ -56,6 +56,7 @@
@@ -234,25 +234,25 @@ index 21a6365..5cf379b 100644
  }
 -void zone_free(DarwinMallocZone*, void* p) { std::free(p); }
 -void* zone_realloc(DarwinMallocZone*, void* p, size_t n) { return std::realloc(p, n); }
-+void zone_free(DarwinMallocZone*, void* p) { darwin::guest_free(p); }
-+void* zone_realloc(DarwinMallocZone*, void* p, size_t n) { return darwin::guest_realloc(p, n); }
++void zone_free(DarwinMallocZone*, void* p) { darwin::free_keeping_readable(p); }
++void* zone_realloc(DarwinMallocZone*, void* p, size_t n) { return darwin::realloc_keeping_readable(p, n); }
  void zone_destroy(DarwinMallocZone*) {}
  void* zone_memalign(DarwinMallocZone*, size_t align, size_t n) {
      void* p = nullptr;
      return posix_memalign(&p, std::max<size_t>(align, sizeof(void*)), n) == 0 ? p : nullptr;
  }
 -void zone_free_definite(DarwinMallocZone*, void* p, size_t) { std::free(p); }
-+void zone_free_definite(DarwinMallocZone*, void* p, size_t) { darwin::guest_free(p); }
++void zone_free_definite(DarwinMallocZone*, void* p, size_t) { darwin::free_keeping_readable(p); }
  size_t zone_pressure_relief(DarwinMallocZone*, size_t) { return 0; }
  DarwinMallocZone* new_zone(const char* name) {
      auto* z = new DarwinMallocZone{};
 diff --git a/tests/test_darwin/freed_memory_test.cpp b/tests/test_darwin/freed_memory_test.cpp
 new file mode 100644
-index 0000000..f03fc9e
+index 0000000..f5163c8
 --- /dev/null
 +++ b/tests/test_darwin/freed_memory_test.cpp
 @@ -0,0 +1,76 @@
-+// guest_free / guest_realloc (runtime/darwin/freed_memory.hpp): a freed block that glibc had mapped stays readable, as
++// free_keeping_readable / realloc_keeping_readable (runtime/darwin/freed_memory.hpp): a freed block that glibc had mapped stays readable, as
 +// on macOS. Runs on any glibc Linux:
 +//
 +//     g++ -std=c++20 -O1 tests/test_darwin/freed_memory_test.cpp runtime/darwin/freed_memory.cpp -o freed && ./freed
@@ -268,8 +268,8 @@ index 0000000..f03fc9e
 +#include "../../runtime/darwin/freed_memory.hpp"
 +
 +using machlator::darwin::freed_ranges_kept;
-+using machlator::darwin::guest_free;
-+using machlator::darwin::guest_realloc;
++using machlator::darwin::free_keeping_readable;
++using machlator::darwin::realloc_keeping_readable;
 +
 +static int g_bad = 0, g_n = 0;
 +static void check(bool ok, const char* what) {
@@ -302,28 +302,28 @@ index 0000000..f03fc9e
 +    const auto* header = static_cast<const size_t*>(p) - 2;
 +    char* end = reinterpret_cast<char*>(const_cast<size_t*>(header)) + (header[1] & ~size_t{7});
 +    mmap(end, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-+    void* q = guest_realloc(p, 4u << 20);
++    void* q = realloc_keeping_readable(p, 4u << 20);
 +    if (!q || q == p) _exit(3);
 +}
 +
 +int main() {
 +    check(child(&std::free) < 0, "glibc's free unmaps a freed 256 KiB block (what the game's free must not do)");
-+    check(child(&guest_free) == 0, "guest_free: the freed block reads as blank memory");
-+    check(child(&moved_by_realloc) == 0, "guest_realloc: the old range of a moved block reads as blank memory");
++    check(child(&free_keeping_readable) == 0, "free_keeping_readable: the freed block reads as blank memory");
++    check(child(&moved_by_realloc) == 0, "realloc_keeping_readable: the old range of a moved block reads as blank memory");
 +
 +    void* small = std::malloc(64);
 +    const size_t before = freed_ranges_kept();
-+    guest_free(small);
-+    check(freed_ranges_kept() == before, "guest_free of a small block keeps nothing");
++    free_keeping_readable(small);
++    check(freed_ranges_kept() == before, "free_keeping_readable of a small block keeps nothing");
 +
 +    void* big = std::malloc(kBlock);
-+    guest_free(big);
-+    check(freed_ranges_kept() == before + 1, "guest_free of a mapped block keeps its range");
++    free_keeping_readable(big);
++    check(freed_ranges_kept() == before + 1, "free_keeping_readable of a mapped block keeps its range");
 +
-+    void* grown = guest_realloc(nullptr, 100);
-+    grown = guest_realloc(grown, 200);
-+    check(grown != nullptr, "guest_realloc of a heap block");
-+    guest_free(grown);
++    void* grown = realloc_keeping_readable(nullptr, 100);
++    grown = realloc_keeping_readable(grown, 200);
++    check(grown != nullptr, "realloc_keeping_readable of a heap block");
++    free_keeping_readable(grown);
 +
 +    std::printf("%d/%d\n", g_n - g_bad, g_n);
 +    return g_bad ? 1 : 0;
