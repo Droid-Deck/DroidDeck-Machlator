@@ -7,6 +7,7 @@ move between the two queues as they are.
 
 - `patches/0001-linux-a-freed-block-glibc-had-mapped-stays-readable-.patch`
   source: https://github.com/xXJSONDeruloXx/machlator/commit/4eab239
+  upstream: https://github.com/K1rAQu/Machlator/pull/68
 - `patches/0002-linux-the-package-carries-a-decode-only-FFmpeg-8-for.patch`
   source: https://github.com/xXJSONDeruloXx/machlator/commit/155fc19
   upstream: https://github.com/K1rAQu/Machlator/pull/63
