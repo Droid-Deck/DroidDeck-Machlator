@@ -14,3 +14,6 @@ move between the two queues as they are.
 - `patches/0003-vulkan-name-the-engine-Machlator-in-the-application-.patch`
   source: https://github.com/xXJSONDeruloXx/machlator/commit/4c478a8
   upstream: https://github.com/K1rAQu/Machlator/pull/64
+- `patches/0004-game-stubs-for-patched-instructions-go-in-any-free-g.patch`
+  source: https://github.com/xXJSONDeruloXx/machlator/commit/53c8226
+  upstream: https://github.com/K1rAQu/Machlator/pull/69
