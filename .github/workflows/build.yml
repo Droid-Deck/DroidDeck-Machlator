@@ -67,6 +67,16 @@ jobs:
             echo "no freed memory test at this ref"
           fi
 
+      - name: Instruction stubs find a free gap in branch reach
+        working-directory: src
+        run: |
+          if [ -f tests/test_loader/stub_pool_test.cpp ]; then
+            g++ -std=c++20 -O1 tests/test_loader/stub_pool_test.cpp runtime/game/stub_pool.cpp -o "$RUNNER_TEMP/stub_pool"
+            "$RUNNER_TEMP/stub_pool"
+          else
+            echo "no stub pool test at this ref"
+          fi
+
       - name: Steam Cloud sync between two devices (stand-in Steam client)
         working-directory: src
         run: |
