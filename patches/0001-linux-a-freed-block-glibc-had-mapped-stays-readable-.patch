@@ -1,4 +1,4 @@
-From 267f4cfaaab35d7b5a08e58c269f41590aaa8a90 Mon Sep 17 00:00:00 2001
+From 4eab2395ed384d8ade58df6791fc9a6bd8021f29 Mon Sep 17 00:00:00 2001
 From: Kurt Himebauch <136133082+xXJSONDeruloXx@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 15:52:49 -0500
 Subject: [PATCH] linux: a freed block glibc had mapped stays readable, as on
@@ -23,15 +23,17 @@ give it back a minute later. Other C libraries free as they did.
 tests/test_darwin/freed_memory_test.cpp shows glibc's free faulting
 on the read and guest_free reading blank memory.
 ---
- android-app/CMakeLists.txt                 |   1 +
- runtime/darwin/darwin_crt.cpp              |   5 +-
- runtime/darwin/freed_memory.cpp            | 113 +++++++++++++++++++++
- runtime/darwin/freed_memory.hpp            |  20 ++++
- runtime/frameworks/darwin_compat_shims.cpp |   7 +-
- tests/test_darwin/freed_memory_test.cpp    |  76 ++++++++++++++
- tests/test_darwin/run_darwin_test.py       |   1 +
- tests/test_objc/run_objc_test.py           |   1 +
- 8 files changed, 219 insertions(+), 5 deletions(-)
+ android-app/CMakeLists.txt                    |   1 +
+ runtime/darwin/darwin_crt.cpp                 |   5 +-
+ runtime/darwin/freed_memory.cpp               | 132 ++++++++++++++++++
+ runtime/darwin/freed_memory.hpp               |  25 ++++
+ runtime/frameworks/darwin_compat_shims.cpp    |   7 +-
+ .../metal/metal_runtime_diag_perf_log.inl     |   8 +-
+ .../metal/metal_runtime_mem_resources.inl     |   1 +
+ tests/test_darwin/freed_memory_test.cpp       |  82 +++++++++++
+ tests/test_darwin/run_darwin_test.py          |   1 +
+ tests/test_objc/run_objc_test.py              |   1 +
+ 10 files changed, 256 insertions(+), 7 deletions(-)
  create mode 100644 runtime/darwin/freed_memory.cpp
  create mode 100644 runtime/darwin/freed_memory.hpp
  create mode 100644 tests/test_darwin/freed_memory_test.cpp
@@ -73,20 +75,33 @@ index 55ffa0e..5104aa4 100644
      reg("_memset_pattern16", &darwin_memset_pattern16);
 diff --git a/runtime/darwin/freed_memory.cpp b/runtime/darwin/freed_memory.cpp
 new file mode 100644
-index 0000000..5b64e53
+index 0000000..4587c93
 --- /dev/null
 +++ b/runtime/darwin/freed_memory.cpp
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,132 @@
 +#include "freed_memory.hpp"
 +
 +#include <sys/mman.h>
 +
++#include <atomic>
 +#include <cstdint>
 +#include <cstdlib>
 +#include <ctime>
 +#include <deque>
 +#include <mutex>
 +#include <vector>
++
++namespace {
++std::atomic<uint64_t> g_mapped_frees{0};
++std::atomic<uint64_t> g_kept_ranges{0};
++std::atomic<uint64_t> g_refused_ranges{0};
++}  // namespace
++
++extern "C" void darwin_freed_memory_stats(uint64_t* mapped_frees, uint64_t* kept, uint64_t* refused) {
++    if (mapped_frees) *mapped_frees = g_mapped_frees.load(std::memory_order_relaxed);
++    if (kept) *kept = g_kept_ranges.load(std::memory_order_relaxed);
++    if (refused) *refused = g_refused_ranges.load(std::memory_order_relaxed);
++}
 +
 +namespace machlator::darwin {
 +
@@ -127,12 +142,18 @@ index 0000000..5b64e53
 +}
 +
 +void keep_readable(char* start, size_t bytes) {
++    g_mapped_frees.fetch_add(1, std::memory_order_relaxed);
 +    void* r = mmap(start, bytes, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-+    if (r == MAP_FAILED) return;  // mapped again already, by someone else
-+    if (r != start) {              // a kernel before 4.17 takes the address as a hint only
-+        munmap(r, bytes);
++    if (r == MAP_FAILED) {  // mapped again already, by someone else
++        g_refused_ranges.fetch_add(1, std::memory_order_relaxed);
 +        return;
 +    }
++    if (r != start) {  // a kernel before 4.17 takes the address as a hint only
++        munmap(r, bytes);
++        g_refused_ranges.fetch_add(1, std::memory_order_relaxed);
++        return;
++    }
++    g_kept_ranges.fetch_add(1, std::memory_order_relaxed);
 +    const int64_t now = now_ns();
 +    std::vector<Range> expired;
 +    {
@@ -192,13 +213,14 @@ index 0000000..5b64e53
 +}  // namespace machlator::darwin
 diff --git a/runtime/darwin/freed_memory.hpp b/runtime/darwin/freed_memory.hpp
 new file mode 100644
-index 0000000..d1b5fbc
+index 0000000..d84019e
 --- /dev/null
 +++ b/runtime/darwin/freed_memory.hpp
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,25 @@
 +#pragma once
 +
 +#include <cstddef>
++#include <cstdint>
 +
 +namespace machlator::darwin {
 +
@@ -216,6 +238,10 @@ index 0000000..d1b5fbc
 +size_t freed_ranges_kept();
 +
 +}  // namespace machlator::darwin
++
++// In the run: frees (and moves or shrinks by realloc) of a block glibc had mapped, the ranges mapped again, and those
++// that could not be (taken by someone else already).
++extern "C" void darwin_freed_memory_stats(uint64_t* mapped_frees, uint64_t* kept, uint64_t* refused);
 diff --git a/runtime/frameworks/darwin_compat_shims.cpp b/runtime/frameworks/darwin_compat_shims.cpp
 index 21a6365..43a5dd9 100644
 --- a/runtime/frameworks/darwin_compat_shims.cpp
@@ -246,12 +272,57 @@ index 21a6365..43a5dd9 100644
  size_t zone_pressure_relief(DarwinMallocZone*, size_t) { return 0; }
  DarwinMallocZone* new_zone(const char* name) {
      auto* z = new DarwinMallocZone{};
+diff --git a/runtime/graphics/metal/metal_runtime_diag_perf_log.inl b/runtime/graphics/metal/metal_runtime_diag_perf_log.inl
+index 264cf8c..000e379 100644
+--- a/runtime/graphics/metal/metal_runtime_diag_perf_log.inl
++++ b/runtime/graphics/metal/metal_runtime_diag_perf_log.inl
+@@ -1287,6 +1287,8 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
+         const loader::TlvStats tlv = loader::tlv_stats();
+         uint64_t big_n = 0, big_bytes = 0;
+         darwin_large_malloc_stats(&big_n, &big_bytes);
++        uint64_t mapped_frees = 0, kept_ranges = 0, refused_ranges = 0;
++        darwin_freed_memory_stats(&mapped_frees, &kept_ranges, &refused_ranges);
+         {
+             const uint64_t dv = g_stat_draws_vin.load(std::memory_order_relaxed);
+             const uint64_t dp = g_stat_draws_pulled.load(std::memory_order_relaxed);
+@@ -1302,7 +1304,8 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
+                  "dropped: %llu SPIR-V + %llu AIR = %.1f MiB; shader modules dropped %llu = %.1f MiB of SPIR-V in the "
+                  "driver, made again for a compile %llu x (%llu translated again, %llu failed), compiles by identifier %llu hit / "
+                  "%llu missed, UBO pushes %llu (%llu bindings, %llu unknown) | TLV slow path "
+-                 "%.1f/frame (%llu blocks) | zero-filled large malloc %.2f/frame (%.2f MiB/frame; %llu in the run)",
++                 "%.1f/frame (%llu blocks) | zero-filled large malloc %.2f/frame (%.2f MiB/frame; %llu in the run) | "
++                 "freed mapped blocks in the run %llu (%llu kept readable, %llu taken already)",
+                  rss / 1024, anon / 1024, file / 1024, swap / 1024,
+                  static_cast<unsigned long long>(g_stat_fn_spv_dropped.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_stat_fn_air_dropped.load(std::memory_order_relaxed)),
+@@ -1322,7 +1325,8 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
+                  static_cast<unsigned long long>(tlv.blocks),
+                  static_cast<double>(big_n - s_prev_big_n) / static_cast<double>(df),
+                  static_cast<double>(big_bytes - s_prev_big_bytes) / (1024.0 * 1024.0) / static_cast<double>(df),
+-                 static_cast<unsigned long long>(big_n));
++                 static_cast<unsigned long long>(big_n), static_cast<unsigned long long>(mapped_frees),
++                 static_cast<unsigned long long>(kept_ranges), static_cast<unsigned long long>(refused_ranges));
+         if (g_texel_views_on) {
+             MLR_LOGI(kTag, "Texture buffers in the run: %u with a native texel-buffer view, %u without (%s)",
+                      g_stat_tbuf_views.load(std::memory_order_relaxed), g_stat_tbuf_no_view.load(std::memory_order_relaxed),
+diff --git a/runtime/graphics/metal/metal_runtime_mem_resources.inl b/runtime/graphics/metal/metal_runtime_mem_resources.inl
+index 97cbb15..e978146 100644
+--- a/runtime/graphics/metal/metal_runtime_mem_resources.inl
++++ b/runtime/graphics/metal/metal_runtime_mem_resources.inl
+@@ -673,6 +673,7 @@ bool dev_supports_family(MlrMTLDevice*, objc::SEL, int64_t family) {
+ 
+ extern "C" uint64_t darwin_reported_memory_override();  // darwin_sysctl_env.cpp: launcher's "memory the game sees"
+ extern "C" void darwin_large_malloc_stats(uint64_t* count, uint64_t* bytes);  // darwin_crt.cpp: zero-filled mallocs
++extern "C" void darwin_freed_memory_stats(uint64_t* mapped_frees, uint64_t* kept, uint64_t* refused);  // freed_memory.cpp
+ extern "C" void darwin_log_memory_owners();  // darwin_memory.cpp: "Memory by owner" line from /proc/self/smaps
+ 
+ uint64_t dev_max_working_set(MlrMTLDevice*, objc::SEL) {
 diff --git a/tests/test_darwin/freed_memory_test.cpp b/tests/test_darwin/freed_memory_test.cpp
 new file mode 100644
-index 0000000..f5163c8
+index 0000000..bdb226d
 --- /dev/null
 +++ b/tests/test_darwin/freed_memory_test.cpp
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,82 @@
 +// free_keeping_readable / realloc_keeping_readable (runtime/darwin/freed_memory.hpp): a freed block that glibc had mapped stays readable, as
 +// on macOS. Runs on any glibc Linux:
 +//
@@ -316,9 +387,15 @@ index 0000000..f5163c8
 +    free_keeping_readable(small);
 +    check(freed_ranges_kept() == before, "free_keeping_readable of a small block keeps nothing");
 +
++    uint64_t frees_before = 0, kept_before = 0, refused_before = 0;
++    darwin_freed_memory_stats(&frees_before, &kept_before, &refused_before);
 +    void* big = std::malloc(kBlock);
 +    free_keeping_readable(big);
 +    check(freed_ranges_kept() == before + 1, "free_keeping_readable of a mapped block keeps its range");
++    uint64_t frees = 0, kept = 0, refused = 0;
++    darwin_freed_memory_stats(&frees, &kept, &refused);
++    check(frees == frees_before + 1 && kept == kept_before + 1 && refused == refused_before,
++          "the run's counts: one mapped free, one range kept");
 +
 +    void* grown = realloc_keeping_readable(nullptr, 100);
 +    grown = realloc_keeping_readable(grown, 200);
