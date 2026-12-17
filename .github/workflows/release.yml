@@ -63,9 +63,15 @@ jobs:
             echo "Machlator $MACHLATOR_TAG (https://github.com/$MACHLATOR_REPO/commit/$MACHLATOR_COMMIT) as a Steam"
             echo "compatibility tool for arm64 Linux, built from $GITHUB_REPOSITORY@$GITHUB_SHA."
             echo
-            echo "Patches, in order:"
+            shopt -s nullglob
+            patches=(patches/*.patch)
+            if [ ${#patches[@]} -eq 0 ]; then
+              echo "No patches: upstream's release as it is."
+            else
+              echo "Patches, in order:"
+            fi
             echo
-            for p in patches/*.patch; do
+            for p in "${patches[@]}"; do
               subject=$(awk '/^Subject: /{s=$0; next} s && /^[ \t]/{s=s $0; next} s{print s; exit}' "$p" |
                 sed 's/^Subject: *\(\[[^]]*\] *\)\{0,1\}//; s/[ \t]\+/ /g')
               echo "- $subject"
