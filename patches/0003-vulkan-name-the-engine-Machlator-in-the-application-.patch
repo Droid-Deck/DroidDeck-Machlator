@@ -1,0 +1,30 @@
+From 4c478a8d29224ce1392da37790af7c2a86fd29f6 Mon Sep 17 00:00:00 2001
+From: Kurt Himebauch <136133082+xXJSONDeruloXx@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:54:19 -0500
+Subject: [PATCH] vulkan: name the engine Machlator in the application info
+
+The instance gave only an application name. DXVK, VKD3D and other
+translation layers name their engine, and layers and overlays read
+it: a performance HUD labels the game's API by it, and showed
+Machlator's games as having none.
+---
+ runtime/graphics/vulkan/vk_context.cpp | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/runtime/graphics/vulkan/vk_context.cpp b/runtime/graphics/vulkan/vk_context.cpp
+index 0efcdfe..9af643d 100644
+--- a/runtime/graphics/vulkan/vk_context.cpp
++++ b/runtime/graphics/vulkan/vk_context.cpp
+@@ -91,6 +91,9 @@ bool VkContext::create_instance(const std::vector<const char*>& requested_exts,
+     std::vector<const char*> inst_exts = requested_exts;
+     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+     app.pApplicationName = "Machlator";
++    // The engine's name, as DXVK and VKD3D give theirs: layers and overlays (a performance HUD) tell the translation
++    // layer the game runs on by it.
++    app.pEngineName = "Machlator";
+     app.apiVersion = VK_API_VERSION_1_3;
+ 
+     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+-- 
+2.50.0.windows.1
+
