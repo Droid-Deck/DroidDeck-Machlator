@@ -5,3 +5,9 @@ taken from (pinned to a commit), and `upstream`, the pull request that submits i
 upstream pull request still needs one. The format is Armada's (`packages/machlator` in armada-os/armada), so patches
 move between the two queues as they are.
 
+- `patches/0001-linux-a-freed-block-glibc-had-mapped-stays-readable-.patch`
+  source: https://github.com/xXJSONDeruloXx/machlator/commit/821078b
+- `patches/0002-linux-the-package-carries-a-decode-only-FFmpeg-8-for.patch`
+  source: https://github.com/xXJSONDeruloXx/machlator/commit/155fc19
+- `patches/0003-vulkan-name-the-engine-Machlator-in-the-application-.patch`
+  source: https://github.com/xXJSONDeruloXx/machlator/commit/4c478a8

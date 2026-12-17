@@ -1,0 +1,184 @@
+From 155fc19a9e128731c186d14c72c59cbf7b966a2e Mon Sep 17 00:00:00 2001
+From: Kurt Himebauch <136133082+xXJSONDeruloXx@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:54:10 -0500
+Subject: [PATCH] linux: the package carries a decode-only FFmpeg 8 for movies
+
+Movies need FFmpeg 8 (libavformat 62, libavcodec 62, libavutil 60,
+libswresample 6), which most arm64 Linux systems do not have yet:
+without it every movie is refused, and a game that waits for its
+opening movie (Hollow Knight's New Game, Prologue.mp4) stays on a
+black screen.
+
+The cross image now builds FFmpeg 8.0.1 as shared libraries, LGPL,
+decoders only (the codecs of android_media.cpp's list, the file
+protocol and the demuxers games ship), and the package carries them
+in lib/. android_media.cpp opens lib/ beside the runtime first,
+dependencies first, then the system's as before.
+---
+ README.md                    |  4 ++--
+ THIRD_PARTY_NOTICES.md       | 14 ++++++++++++++
+ linux/build_linux.py         | 10 ++++++++++
+ linux/docker/Dockerfile      | 17 +++++++++++++----
+ linux/host/android_media.cpp | 29 +++++++++++++++++++++++------
+ 5 files changed, 62 insertions(+), 12 deletions(-)
+
+diff --git a/README.md b/README.md
+index 85b3131..cec34b7 100644
+--- a/README.md
++++ b/README.md
+@@ -173,8 +173,8 @@ it as `machlator-linux-arm64.tar.gz`; extract it into Steam's `compatibilitytool
+ 
+ - Needs an arm64 Linux with glibc 2.38 or newer, an **Adreno 7xx or 8xx** with Mesa Turnip, X11 or Xwayland
+   (`libxcb`), and `libpulse` (PulseAudio or PipeWire's pulse server). Used when present: SDL2 for controllers,
+-  `libxcb-xinput` for touch (a finger is the mouse, as in the APK), FFmpeg 8 (`libavformat62`, `libavcodec62`,
+-  `libswresample6`) for movies, which are skipped without it.
++  `libxcb-xinput` for touch (a finger is the mouse, as in the APK). Movies play through the decode-only FFmpeg 8
++  build the package carries in `lib/` (LGPL-2.1; see `THIRD_PARTY_NOTICES.md`).
+ - The game's Steam API reaches the running Steam client through its native arm64 library (`linuxarm64/steamclient.so`).
+ - Saves: Steam's Linux client cannot sync a Mac game's Auto-Cloud files when it runs through a tool, so the runtime keeps
+   the game's Mac home (saves, preferences) in the game's Steam Cloud itself, as one file (`machlator-home.mlrcloud`):
+diff --git a/THIRD_PARTY_NOTICES.md b/THIRD_PARTY_NOTICES.md
+index 20741b0..21f7a33 100644
+--- a/THIRD_PARTY_NOTICES.md
++++ b/THIRD_PARTY_NOTICES.md
+@@ -43,6 +43,7 @@ runtime and Darwin interfaces that the runtime provides are written from scratch
+ | Mesa BPTC tables (BC6H / BC7 partitions, anchors, modes) | MIT | `runtime/graphics/metal/shaders/bcn_decode_tables.glsl` | yes, as SPIR-V inside `libmachlator.so` |
+ | Android NDK interfaces (AAudio, media, native_window, log) | Apache-2.0 | `linux/compat/`: declarations of the part the runtime uses, with the NDK's values; implemented by `linux/host/android_*.cpp` | no; Linux build only |
+ | LLVM libc++ / libc++abi / libunwind 18.1.8, built with the NDK's `__ndk1` namespace | Apache-2.0 WITH LLVM-exception | `linux/docker/Dockerfile`, statically linked | no; in the Linux `machlator` executable |
++| FFmpeg 8.0.1: libavformat, libavcodec, libavutil, libswresample, libswscale (decoders only) | LGPL-2.1-or-later | built by `linux/docker/Dockerfile` from the release tarball; see below | no; shared libraries in the Linux package's `lib/` |
+ 
+ ---
+ 
+@@ -316,6 +317,19 @@ THE SOFTWARE.
+ - In the APK: `assets/licenses/Steam-LIBRARIES.txt` (this list) and the licence and notice files found inside the
+   libraries (`Steam-*.txt`). The text of the Apache License 2.0 is `Kotlin-Apache-2.0.txt`.
+ 
++## FFmpeg: LGPL-2.1-or-later
++
++- Where: the Linux package's `lib/` (`libavformat.so.62`, `libavcodec.so.62`, `libavutil.so.60`,
++  `libswresample.so.6`, `libswscale.so.9`), opened at run time by `linux/host/android_media.cpp` to play games'
++  movies. They are separate shared libraries: replace them with another FFmpeg 8 build of the same sonames, or delete
++  `lib/` to use the system's.
++- Source: <https://ffmpeg.org/releases/ffmpeg-8.0.1.tar.xz> (SHA-256
++  `05ee0b03119b45c0bdb4df654b96802e909e0a752f72e4fe3794f487229e5a41`), unmodified, configured as in
++  `linux/docker/Dockerfile` (no GPL or non-free parts).
++- Licence: GNU Lesser General Public License v2.1 or later, carried as `lib/COPYING.LGPLv2.1`.
++
++---
++
+ ## LLVM libc++ and libc++abi: Apache-2.0 WITH LLVM-exception
+ 
+ - Where: every native library is linked with `-static-libstdc++` against the Android NDK's libc++.
+diff --git a/linux/build_linux.py b/linux/build_linux.py
+index 12d2b5a..5c1ca38 100755
+--- a/linux/build_linux.py
++++ b/linux/build_linux.py
+@@ -25,6 +25,8 @@ ANDROID_ONLY = {"jni_bridge.cpp", "vk_driver_loader.cpp"}
+ GRADLE_KTS = ROOT / "android-app" / "build.gradle.kts"
+ STEAM_DIR = ROOT / "linux" / "steam"
+ PACKAGE = "machlator-linux-arm64.tar.gz"
++FFMPEG_LIB = Path("/opt/ffmpeg8/lib")
++FFMPEG_SONAMES = ("libavutil.so.60", "libswresample.so.6", "libswscale.so.9", "libavcodec.so.62", "libavformat.so.62")
+ 
+ 
+ def apk_version() -> str:
+@@ -46,6 +48,14 @@ def package(exe: Path, version: str) -> Path:
+         shutil.copy2(STEAM_DIR / name, stage / name)
+     for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+         shutil.copy2(ROOT / name, stage / name)
++    # FFmpeg for movies (linux/docker/Dockerfile builds it), by soname: linux/host/android_media.cpp opens lib/ first.
++    if all((FFMPEG_LIB / name).exists() for name in FFMPEG_SONAMES):
++        (stage / "lib").mkdir()
++        for name in FFMPEG_SONAMES:
++            subprocess.check_call(["llvm-strip", "-o", str(stage / "lib" / name), str((FFMPEG_LIB / name).resolve())])
++        shutil.copy2(FFMPEG_LIB.parent / "COPYING.LGPLv2.1", stage / "lib" / "COPYING.LGPLv2.1")
++    else:
++        print(f"no FFmpeg in {FFMPEG_LIB}: the package plays movies only with the system's FFmpeg 8")
+ 
+     def normalize(info: tarfile.TarInfo) -> tarfile.TarInfo:
+         info.uid = info.gid = 0
+diff --git a/linux/docker/Dockerfile b/linux/docker/Dockerfile
+index 96dd20e..7296ee6 100644
+--- a/linux/docker/Dockerfile
++++ b/linux/docker/Dockerfile
+@@ -31,10 +31,19 @@ RUN curl -fsSL -o /tmp/llvm.tar.xz https://github.com/llvm/llvm-project/releases
+     ninja -C /tmp/rt install && rm -rf /tmp/rt /tmp/llvm-project-18.1.8.src
+ # XInput2 headers for touch (the library itself is opened at run time: linux/host/host_input.cpp).
+ RUN apt-get update && apt-get install -y --no-install-recommends libxcb-xinput-dev:arm64 make && rm -rf /var/lib/apt/lists/*
+-# FFmpeg 8 headers, matching libavformat62 / libavcodec62 (linux/host/android_media.cpp opens the libraries at run time).
+-# Headers only: nothing of FFmpeg is linked or shipped.
++# FFmpeg 8 (libavformat 62, libavcodec 62, libavutil 60, libswresample 6, libswscale 9) for movies: the headers for
++# linux/host/android_media.cpp, which opens the libraries at run time, and a decode-only LGPL build of them that the
++# package carries in lib/ (build_linux.py), with the decoders of android_media.cpp's codec list.
+ RUN curl -fsSL -o /tmp/ffmpeg.tar.xz https://ffmpeg.org/releases/ffmpeg-8.0.1.tar.xz && \
+     echo '05ee0b03119b45c0bdb4df654b96802e909e0a752f72e4fe3794f487229e5a41  /tmp/ffmpeg.tar.xz' | sha256sum -c && \
+     tar -xJf /tmp/ffmpeg.tar.xz -C /tmp && cd /tmp/ffmpeg-8.0.1 && \
+-    ./configure --prefix=/opt/ffmpeg8 --cc=clang --disable-x86asm --disable-programs --disable-doc --disable-everything && \
+-    make install-headers && cd / && rm -rf /tmp/ffmpeg-8.0.1 /tmp/ffmpeg.tar.xz
++    ./configure --prefix=/opt/ffmpeg8 --enable-cross-compile --arch=aarch64 --target-os=linux \
++      --host-cc=clang --pkg-config=false --cc="clang --target=aarch64-linux-gnu" \
++      --ld="clang --target=aarch64-linux-gnu -fuse-ld=lld" \
++      --ar=llvm-ar --ranlib=llvm-ranlib --nm=llvm-nm --strip=llvm-strip --extra-cflags="-march=armv8.2-a" \
++      --enable-shared --disable-static --disable-programs --disable-doc --disable-avdevice --disable-avfilter \
++      --disable-network --disable-autodetect --disable-everything --enable-protocol=file \
++      --enable-demuxer=mov,matroska,ogg,avi,mpegps,mpegts,mp3,aac,flac,wav,ac3,eac3,h264,hevc,m4v,ivf \
++      --enable-decoder=h264,hevc,vp8,vp9,mpeg4,mpeg2video,mpeg1video,prores,mjpeg,theora,aac,aac_latm,mp3,mp3float,mp2,mp2float,opus,vorbis,flac,ac3,eac3,alac,pcm_s16le,pcm_s16be,pcm_s24le,pcm_f32le,pcm_u8,adpcm_ima_wav \
++      --enable-parser=h264,hevc,vp8,vp9,mpeg4video,mpegvideo,aac,aac_latm,mpegaudio,opus,vorbis,flac,ac3 && \
++    make -j"$(nproc)" install && cp COPYING.LGPLv2.1 /opt/ffmpeg8/ && cd / && rm -rf /tmp/ffmpeg-8.0.1 /tmp/ffmpeg.tar.xz
+diff --git a/linux/host/android_media.cpp b/linux/host/android_media.cpp
+index 709298f..f56f779 100644
+--- a/linux/host/android_media.cpp
++++ b/linux/host/android_media.cpp
+@@ -5,7 +5,8 @@
+ // Extractor and decoders are FFmpeg's: the extractor hands out FFmpeg packets and keeps the stream's parameters in the
+ // track format, so the decoder made from that format reads them as they are (an MP4's H.264 stays AVCC). Pictures come
+ // out as byte buffers (I420 or NV12) and sound as float PCM; AImageReader is refused, which is the runtime's own path to
+-// byte buffers. Without the libraries every source is refused and a movie ends at once, as it did before.
++// byte buffers. The package carries a decode-only build of them in lib/; without the libraries every source is refused
++// and a movie ends at once, as it did before.
+ #include <dlfcn.h>
+ #include <media/NdkImageReader.h>
+ #include <media/NdkMediaCodec.h>
+@@ -87,10 +88,26 @@ const Ff& ff() {
+     static Ff f;
+     static std::once_flag once;
+     std::call_once(once, [] {
+-        void* fmt = dlopen("libavformat.so.62", RTLD_NOW | RTLD_LOCAL);
+-        void* codec = dlopen("libavcodec.so.62", RTLD_NOW | RTLD_LOCAL);
+-        void* util = dlopen("libavutil.so.60", RTLD_NOW | RTLD_LOCAL);
+-        void* swr = dlopen("libswresample.so.6", RTLD_NOW | RTLD_LOCAL);
++        // The package's own build in lib/ beside the runtime first (linux/build_linux.py), then the system's. They are
++        // opened dependencies first: each library's own needs are then met by the copies already loaded.
++        static const std::string shipped = [] {
++            char exe[4096];
++            const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
++            if (n <= 0) return std::string();
++            const std::string path(exe, static_cast<size_t>(n));
++            const size_t slash = path.rfind('/');
++            return slash == std::string::npos ? std::string() : path.substr(0, slash) + "/lib/";
++        }();
++        auto load = [](const char* name) -> void* {
++            if (!shipped.empty()) {
++                if (void* h = dlopen((shipped + name).c_str(), RTLD_NOW | RTLD_LOCAL)) return h;
++            }
++            return dlopen(name, RTLD_NOW | RTLD_LOCAL);
++        };
++        void* util = load("libavutil.so.60");
++        void* swr = load("libswresample.so.6");
++        void* codec = load("libavcodec.so.62");
++        void* fmt = load("libavformat.so.62");
+         if (!fmt || !codec || !util || !swr) {
+             std::fprintf(stderr, "machlator: movies need FFmpeg 8 (libavformat.so.62, libavcodec.so.62, libavutil.so.60, "
+                                  "libswresample.so.6): %s; movies are skipped\n", dlerror());
+@@ -139,7 +156,7 @@ const Ff& ff() {
+         sym(swr, f.swr_init, "swr_init");
+         sym(swr, f.swr_convert, "swr_convert");
+         sym(swr, f.swr_free, "swr_free");
+-        if (void* sws = dlopen("libswscale.so.9", RTLD_NOW | RTLD_LOCAL)) {
++        if (void* sws = load("libswscale.so.9")) {
+             f.sws_get = reinterpret_cast<decltype(f.sws_get)>(dlsym(sws, "sws_getCachedContext"));
+             f.sws_scale = reinterpret_cast<decltype(f.sws_scale)>(dlsym(sws, "sws_scale"));
+             f.sws_free = reinterpret_cast<decltype(f.sws_free)>(dlsym(sws, "sws_freeContext"));
+-- 
+2.50.0.windows.1
+
