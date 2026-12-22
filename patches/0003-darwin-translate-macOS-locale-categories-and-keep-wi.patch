@@ -1,4 +1,4 @@
-From a4e6b0680a09962ab8bee331610463f45f04ba0a Mon Sep 17 00:00:00 2001
+From 59ba9259a5b11b347906814e6937a6a979bc77a1 Mon Sep 17 00:00:00 2001
 From: maxjivi05 <maxjividen@gmail.com>
 Date: Tue, 22 Dec 2026 07:31:38 -0500
 Subject: [PATCH] darwin: translate macOS locale categories and keep wide text
@@ -7,17 +7,19 @@ Subject: [PATCH] darwin: translate macOS locale categories and keep wide text
 macOS and the host number LC_* differently: LC_CTYPE is 2 there and 0 here, so setlocale(LC_CTYPE, "en_US.UTF-8") changed the time category and reported success. glibc also starts in the C locale, where every wide character beyond ASCII fails to convert. newlocale masks had the same mismatch, and uselocale, duplocale, wcsnrtombs and mbsnrtowcs were missing.
 
 Categories and masks are translated, the character type stays UTF-8 in every locale as the runtime already assumes, and the names a program reads back are the macOS ones.
+
+iconv also accepts the native-endian names Apple's libiconv lists: UCS-4-INTERNAL, UTF-32-INTERNAL, UCS-2-INTERNAL and UTF-16-INTERNAL.
 ---
  android-app/CMakeLists.txt              |   1 +
- runtime/darwin/darwin_crt.cpp           |  10 +-
- runtime/darwin/guest_locale.cpp         | 173 ++++++++++++++++++++++++
- runtime/darwin/guest_locale.hpp         |  14 ++
+ runtime/darwin/darwin_crt.cpp           |  15 +-
+ runtime/darwin/guest_locale.cpp         | 185 ++++++++++++++++++++++++
+ runtime/darwin/guest_locale.hpp         |  16 ++
  runtime/darwin/libcxx_wide.cpp          |   8 +-
- tests/test_darwin/guest_locale_test.cpp | 115 ++++++++++++++++
+ tests/test_darwin/guest_locale_test.cpp | 150 +++++++++++++++++++
  tests/test_darwin/run_darwin_test.py    |   1 +
  tests/test_libcxx/run_libcxx_test.py    |   1 +
  tests/test_objc/run_objc_test.py        |   1 +
- 9 files changed, 316 insertions(+), 8 deletions(-)
+ 9 files changed, 369 insertions(+), 9 deletions(-)
  create mode 100644 runtime/darwin/guest_locale.cpp
  create mode 100644 runtime/darwin/guest_locale.hpp
  create mode 100644 tests/test_darwin/guest_locale_test.cpp
@@ -35,7 +37,7 @@ index 69b7407..3a96a01 100644
      "${RUNTIME_DIR}/darwin/darwin_commoncrypto.cpp"
      "${RUNTIME_DIR}/darwin/darwin_libsystem_ext.cpp"
 diff --git a/runtime/darwin/darwin_crt.cpp b/runtime/darwin/darwin_crt.cpp
-index e85ff43..fca01e6 100644
+index e85ff43..3b3b0c0 100644
 --- a/runtime/darwin/darwin_crt.cpp
 +++ b/runtime/darwin/darwin_crt.cpp
 @@ -3,6 +3,7 @@
@@ -46,7 +48,19 @@ index e85ff43..fca01e6 100644
  #include "guest_pthread.hpp"
  #include "sd_reads.hpp"
  #include "thread_policy.hpp"
-@@ -1993,8 +1994,11 @@ void register_darwin_symbols(
+@@ -1405,7 +1406,10 @@ size_t mac_iconv(MacIconv& m, char** in, size_t* inleft, char** out, size_t* out
+ 
+ // iconv: Bionic's (UTF-8 / 16 / 32, UCS-2 / 4, ASCII, Latin-1) plus UTF-8-MAC above; iconv_t is an opaque pointer in
+ // both. A code set Bionic does not know is logged with its pair; errno values (EILSEQ 84 -> 92) are translated.
+-void* darwin_iconv_open(const char* to, const char* from) {
++void* darwin_iconv_open(const char* guest_to, const char* guest_from) {
++    const std::string to_name = host_charset_name(guest_to), from_name = host_charset_name(guest_from);
++    const char* to = to_name.c_str();
++    const char* from = from_name.c_str();
+     const bool to_mac = is_utf8_mac(to), from_mac = is_utf8_mac(from);
+     if (to_mac || from_mac) {
+         auto* m = new MacIconv();
+@@ -1993,8 +1997,11 @@ void register_darwin_symbols(
      reg("_wmemset", &std::wmemset);
      reg("_ldiv", +[](long a, long b) -> std::ldiv_t { return std::ldiv(a, b); });
      reg("_fnmatch", &fnmatch);
@@ -60,7 +74,7 @@ index e85ff43..fca01e6 100644
      reg("_freelocale", &freelocale);
      reg("_localeconv", &localeconv);
      reg("_abort", &std::abort);
-@@ -2258,6 +2262,8 @@ void register_darwin_symbols(
+@@ -2258,6 +2265,8 @@ void register_darwin_symbols(
      reg("_mbrtowc", errno_synced<&std::mbrtowc, Fails::kErrnoSet>);
      reg("_mbsrtowcs", +[](wchar_t* d, const char** s, size_t n, mbstate_t* ps) -> size_t { return std::mbsrtowcs(d, s, n, ps); });
      reg("_wcsrtombs", +[](char* d, const wchar_t** s, size_t n, mbstate_t* ps) -> size_t { return std::wcsrtombs(d, s, n, ps); });
@@ -71,10 +85,10 @@ index e85ff43..fca01e6 100644
      reg("_pthread_threadid_np", +[](pthread_t t, uint64_t* id) -> int {
 diff --git a/runtime/darwin/guest_locale.cpp b/runtime/darwin/guest_locale.cpp
 new file mode 100644
-index 0000000..d939502
+index 0000000..1b8aeac
 --- /dev/null
 +++ b/runtime/darwin/guest_locale.cpp
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,185 @@
 +#include "guest_locale.hpp"
 +
 +#include <langinfo.h>
@@ -221,6 +235,18 @@ index 0000000..d939502
 +    return s.returned[category].data();
 +}
 +
++std::string host_charset_name(const char* name) {
++    const std::string_view full(name ? name : "");
++    const std::string_view base = full.substr(0, full.find("//"));
++    const std::string suffix(full.substr(base.size()));
++    const auto is = [&](std::string_view known) {
++        return base.size() == known.size() && ::strncasecmp(base.data(), known.data(), known.size()) == 0;
++    };
++    if (is("UCS-4-INTERNAL") || is("UTF-32-INTERNAL")) return "UTF-32LE" + suffix;
++    if (is("UCS-2-INTERNAL") || is("UTF-16-INTERNAL")) return "UTF-16LE" + suffix;
++    return std::string(full);
++}
++
 +locale_t guest_newlocale(int mask, const char* name, locale_t base) {
 +    mask &= kDarwinAllMask;
 +    locale_t made;
@@ -250,14 +276,15 @@ index 0000000..d939502
 +}  // namespace machlator::darwin
 diff --git a/runtime/darwin/guest_locale.hpp b/runtime/darwin/guest_locale.hpp
 new file mode 100644
-index 0000000..6d26054
+index 0000000..fe0197d
 --- /dev/null
 +++ b/runtime/darwin/guest_locale.hpp
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,16 @@
 +#pragma once
 +
 +#include <locale.h>
 +
++#include <string>
 +#include <string_view>
 +
 +namespace machlator::darwin {
@@ -265,6 +292,7 @@ index 0000000..6d26054
 +void init_guest_locale();
 +bool is_mac_locale_name(std::string_view name);
 +char* guest_setlocale(int darwin_category, const char* name);
++std::string host_charset_name(const char* name);
 +locale_t guest_newlocale(int darwin_mask, const char* name, locale_t base);
 +
 +}  // namespace machlator::darwin
@@ -296,11 +324,13 @@ index f489714..0392c0c 100644
      return std::locale("C.UTF-8");
 diff --git a/tests/test_darwin/guest_locale_test.cpp b/tests/test_darwin/guest_locale_test.cpp
 new file mode 100644
-index 0000000..eb94dd1
+index 0000000..7e00028
 --- /dev/null
 +++ b/tests/test_darwin/guest_locale_test.cpp
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,150 @@
 +#include "../../runtime/darwin/guest_locale.hpp"
++
++#include <iconv.h>
 +
 +#include <cstdio>
 +#include <cstdlib>
@@ -347,7 +377,40 @@ index 0000000..eb94dd1
 +    return out;
 +}
 +
++static std::string recode(const char* to, const char* from, const void* text, size_t bytes) {
++    iconv_t cd = ::iconv_open(host_charset_name(to).c_str(), host_charset_name(from).c_str());
++    if (cd == reinterpret_cast<iconv_t>(-1)) return "REFUSED";
++    char out[64];
++    char* in = static_cast<char*>(const_cast<void*>(text));
++    char* at = out;
++    size_t left = sizeof(out);
++    const size_t r = ::iconv(cd, &in, &bytes, &at, &left);
++    ::iconv_close(cd);
++    return r == static_cast<size_t>(-1) ? "FAILED" : std::string(out, sizeof(out) - left);
++}
++static void check_charsets() {
++    const std::string utf8 = "a\xC3\xA9\xF0\x9F\x98\x80";
++    const std::u32string u32 = U"a\u00e9\U0001F600";
++    const std::u16string u16 = u"a\u00e9\U0001F600";
++    const std::string bytes32(reinterpret_cast<const char*>(u32.data()), u32.size() * 4);
++    const std::string bytes16(reinterpret_cast<const char*>(u16.data()), u16.size() * 2);
++    for (const char* name : {"UCS-4-INTERNAL", "ucs-4-internal", "UTF-32-INTERNAL"}) {
++        CHECK(recode("UTF-8", name, bytes32.data(), bytes32.size()) == utf8);
++        CHECK(recode(name, "UTF-8", utf8.data(), utf8.size()) == bytes32);
++    }
++    for (const char* name : {"UCS-2-INTERNAL", "UTF-16-INTERNAL"}) {
++        CHECK(recode("UTF-8", name, bytes16.data(), bytes16.size()) == utf8);
++        CHECK(recode(name, "UTF-8", utf8.data(), utf8.size()) == bytes16);
++    }
++    CHECK(host_charset_name("UCS-4-INTERNAL//IGNORE") == "UTF-32LE//IGNORE");
++    for (const char* name : {"", "UTF-8", "UTF-8-MAC", "UTF-16", "UTF-32", "ISO-8859-1//TRANSLIT", "INTERNAL"}) {
++        CHECK(host_charset_name(name) == name);
++    }
++    CHECK(host_charset_name(nullptr).empty());
++}
++
 +int main() {
++    check_charsets();
 +    for (const char* v : {"LC_ALL", "LC_CTYPE", "LC_NUMERIC", "LANG"}) ::unsetenv(v);
 +    CHECK(narrow(L"é") == "FAILED");
 +    init_guest_locale();
