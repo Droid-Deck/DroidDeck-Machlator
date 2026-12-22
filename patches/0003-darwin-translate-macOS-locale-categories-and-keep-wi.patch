@@ -1,4 +1,4 @@
-From 59ba9259a5b11b347906814e6937a6a979bc77a1 Mon Sep 17 00:00:00 2001
+From 2167d6c2d75a0c1035b199d42e4e5a6e273c1673 Mon Sep 17 00:00:00 2001
 From: maxjivi05 <maxjividen@gmail.com>
 Date: Tue, 22 Dec 2026 07:31:38 -0500
 Subject: [PATCH] darwin: translate macOS locale categories and keep wide text
@@ -12,14 +12,14 @@ iconv also accepts the native-endian names Apple's libiconv lists: UCS-4-INTERNA
 ---
  android-app/CMakeLists.txt              |   1 +
  runtime/darwin/darwin_crt.cpp           |  15 +-
- runtime/darwin/guest_locale.cpp         | 185 ++++++++++++++++++++++++
+ runtime/darwin/guest_locale.cpp         | 186 ++++++++++++++++++++++++
  runtime/darwin/guest_locale.hpp         |  16 ++
  runtime/darwin/libcxx_wide.cpp          |   8 +-
- tests/test_darwin/guest_locale_test.cpp | 150 +++++++++++++++++++
+ tests/test_darwin/guest_locale_test.cpp | 169 +++++++++++++++++++++
  tests/test_darwin/run_darwin_test.py    |   1 +
  tests/test_libcxx/run_libcxx_test.py    |   1 +
  tests/test_objc/run_objc_test.py        |   1 +
- 9 files changed, 369 insertions(+), 9 deletions(-)
+ 9 files changed, 389 insertions(+), 9 deletions(-)
  create mode 100644 runtime/darwin/guest_locale.cpp
  create mode 100644 runtime/darwin/guest_locale.hpp
  create mode 100644 tests/test_darwin/guest_locale_test.cpp
@@ -85,10 +85,10 @@ index e85ff43..3b3b0c0 100644
      reg("_pthread_threadid_np", +[](pthread_t t, uint64_t* id) -> int {
 diff --git a/runtime/darwin/guest_locale.cpp b/runtime/darwin/guest_locale.cpp
 new file mode 100644
-index 0000000..1b8aeac
+index 0000000..e800095
 --- /dev/null
 +++ b/runtime/darwin/guest_locale.cpp
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,186 @@
 +#include "guest_locale.hpp"
 +
 +#include <langinfo.h>
@@ -107,6 +107,7 @@ index 0000000..1b8aeac
 +
 +struct Category {
 +    const char* variable;
++    int guest_mask;
 +    int host;
 +    int host_mask;
 +};
@@ -118,13 +119,13 @@ index 0000000..1b8aeac
 +constexpr const char* kUtf8Locale = "C.UTF-8";
 +
 +constexpr std::array<Category, kDarwinLast> kCategories{{
-+    {"LC_ALL", LC_ALL, LC_ALL_MASK},
-+    {"LC_COLLATE", LC_COLLATE, LC_COLLATE_MASK},
-+    {"LC_CTYPE", LC_CTYPE, LC_CTYPE_MASK},
-+    {"LC_MESSAGES", LC_MESSAGES, LC_MESSAGES_MASK},
-+    {"LC_MONETARY", LC_MONETARY, LC_MONETARY_MASK},
-+    {"LC_NUMERIC", LC_NUMERIC, LC_NUMERIC_MASK},
-+    {"LC_TIME", LC_TIME, LC_TIME_MASK},
++    {"LC_ALL", kDarwinAllMask, LC_ALL, LC_ALL_MASK},
++    {"LC_COLLATE", 1 << 0, LC_COLLATE, LC_COLLATE_MASK},
++    {"LC_CTYPE", 1 << 1, LC_CTYPE, LC_CTYPE_MASK},
++    {"LC_MONETARY", 1 << 3, LC_MONETARY, LC_MONETARY_MASK},
++    {"LC_NUMERIC", 1 << 4, LC_NUMERIC, LC_NUMERIC_MASK},
++    {"LC_TIME", 1 << 5, LC_TIME, LC_TIME_MASK},
++    {"LC_MESSAGES", 1 << 2, LC_MESSAGES, LC_MESSAGES_MASK},
 +}};
 +
 +struct Choice {
@@ -260,7 +261,7 @@ index 0000000..1b8aeac
 +    }
 +    if (!made || mask == 0) return made;
 +    for (int i = 1; i < kDarwinLast; ++i) {
-+        if (!(mask & (1 << (i - 1)))) continue;
++        if (!(mask & kCategories[i].guest_mask)) continue;
 +        const std::optional<Choice> chosen = choose(i, name ? name : "C");
 +        locale_t next = chosen ? ::newlocale(kCategories[i].host_mask, chosen->host.c_str(), made) : nullptr;
 +        if (!next) {
@@ -324,14 +325,16 @@ index f489714..0392c0c 100644
      return std::locale("C.UTF-8");
 diff --git a/tests/test_darwin/guest_locale_test.cpp b/tests/test_darwin/guest_locale_test.cpp
 new file mode 100644
-index 0000000..7e00028
+index 0000000..58e5b4d
 --- /dev/null
 +++ b/tests/test_darwin/guest_locale_test.cpp
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,169 @@
 +#include "../../runtime/darwin/guest_locale.hpp"
 +
 +#include <iconv.h>
++#include <langinfo.h>
 +
++#include <clocale>
 +#include <cstdio>
 +#include <cstdlib>
 +#include <cwchar>
@@ -348,7 +351,7 @@ index 0000000..7e00028
 +        }                                                      \
 +    } while (0)
 +
-+enum { kAll, kCollate, kCtype, kMessages, kMonetary, kNumeric, kTime };
++enum { kAll, kCollate, kCtype, kMonetary, kNumeric, kTime, kMessages };
 +
 +static std::string narrow(const wchar_t* text) {
 +    char out[64] = {};
@@ -444,6 +447,23 @@ index 0000000..7e00028
 +
 +    if (locale_t german = ::newlocale(LC_NUMERIC_MASK, "de_DE.UTF-8", nullptr)) {
 +        ::freelocale(german);
++        const struct { int guest, guest_mask, host; } pairs[] = {
++            {1, 0x01, LC_COLLATE}, {2, 0x02, LC_CTYPE}, {3, 0x08, LC_MONETARY},
++            {4, 0x10, LC_NUMERIC}, {5, 0x20, LC_TIME},  {6, 0x04, LC_MESSAGES},
++        };
++        for (const auto& pair : pairs) {
++            CHECK(guest_setlocale(kAll, "C") != nullptr);
++            CHECK(guest_setlocale(pair.guest, "de_DE.UTF-8") != nullptr);
++            locale_t made = guest_newlocale(pair.guest_mask, "de_DE.UTF-8", nullptr);
++            CHECK(made != nullptr);
++            for (const auto& other : pairs) {
++                const bool same = other.host == pair.host;
++                CHECK((std::string(std::setlocale(other.host, nullptr)) == "de_DE.UTF-8") == same);
++                CHECK((std::string(::nl_langinfo_l(NL_LOCALE_NAME(other.host), made)) == "de_DE.UTF-8") == same);
++            }
++            ::freelocale(made);
++        }
++        CHECK(guest_setlocale(kAll, "C") != nullptr);
 +        CHECK(guest_setlocale(kNumeric, "de_DE.UTF-8") != nullptr && decimal() == "1,5" && converts());
 +        locale_t dots = guest_newlocale(1 << 4, "C", nullptr);
 +        locale_t before = ::uselocale(dots);
