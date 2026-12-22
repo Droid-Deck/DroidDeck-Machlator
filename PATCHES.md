@@ -5,3 +5,9 @@ taken from (pinned to a commit), and `upstream`, the pull request that submits i
 upstream pull request still needs one. The format is Armada's (`packages/machlator` in armada-os/armada), so patches
 move between the two queues as they are.
 
+- `patches/0001-metal-honor-sRGB-CAMetalLayer-pixelFormat-on-direct-.patch`
+  source: https://github.com/K1rAQu/Machlator/commit/e1ae448 (Kevin Hester)
+  upstream: https://github.com/K1rAQu/Machlator/pull/128, merged after v0.5.38
+- `patches/0002-PR-128-follow-up-no-sRGB-swapchain-on-Android-or-wit.patch`
+  source: https://github.com/K1rAQu/Machlator/commit/2439b49 (K1rAQu)
+  upstream: on main after v0.5.38, the follow-up to https://github.com/K1rAQu/Machlator/pull/128
