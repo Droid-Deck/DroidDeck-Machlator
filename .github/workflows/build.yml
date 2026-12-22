@@ -77,6 +77,17 @@ jobs:
             echo "no stub pool test at this ref"
           fi
 
+      - name: macOS locale categories and wide text on glibc
+        working-directory: src
+        run: |
+          if [ -f tests/test_darwin/guest_locale_test.cpp ]; then
+            sudo locale-gen de_DE.UTF-8
+            g++ -std=c++20 -O1 tests/test_darwin/guest_locale_test.cpp runtime/darwin/guest_locale.cpp -o "$RUNNER_TEMP/guest_locale"
+            "$RUNNER_TEMP/guest_locale"
+          else
+            echo "no guest locale test at this ref"
+          fi
+
       - name: Steam Cloud sync between two devices (stand-in Steam client)
         working-directory: src
         run: |
