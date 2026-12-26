@@ -1,7 +1,7 @@
-From 2167d6c2d75a0c1035b199d42e4e5a6e273c1673 Mon Sep 17 00:00:00 2001
+From 52b6cf260b7c42e1f940694521799486d11e6478 Mon Sep 17 00:00:00 2001
 From: maxjivi05 <maxjividen@gmail.com>
 Date: Tue, 22 Dec 2026 07:31:38 -0500
-Subject: [PATCH] darwin: translate macOS locale categories and keep wide text
+Subject: [PATCH] darwin: translate macOS locale categories and keep wide text 
  UTF-8 on glibc
 
 macOS and the host number LC_* differently: LC_CTYPE is 2 there and 0 here, so setlocale(LC_CTYPE, "en_US.UTF-8") changed the time category and reported success. glibc also starts in the C locale, where every wide character beyond ASCII fails to convert. newlocale masks had the same mismatch, and uselocale, duplocale, wcsnrtombs and mbsnrtowcs were missing.
@@ -11,7 +11,7 @@ Categories and masks are translated, the character type stays UTF-8 in every loc
 iconv also accepts the native-endian names Apple's libiconv lists: UCS-4-INTERNAL, UTF-32-INTERNAL, UCS-2-INTERNAL and UTF-16-INTERNAL.
 ---
  android-app/CMakeLists.txt              |   1 +
- runtime/darwin/darwin_crt.cpp           |  15 +-
+ runtime/darwin/darwin_crt.cpp           |  14 +-
  runtime/darwin/guest_locale.cpp         | 186 ++++++++++++++++++++++++
  runtime/darwin/guest_locale.hpp         |  16 ++
  runtime/darwin/libcxx_wide.cpp          |   8 +-
@@ -19,17 +19,17 @@ iconv also accepts the native-endian names Apple's libiconv lists: UCS-4-INTERNA
  tests/test_darwin/run_darwin_test.py    |   1 +
  tests/test_libcxx/run_libcxx_test.py    |   1 +
  tests/test_objc/run_objc_test.py        |   1 +
- 9 files changed, 389 insertions(+), 9 deletions(-)
+ 9 files changed, 388 insertions(+), 9 deletions(-)
  create mode 100644 runtime/darwin/guest_locale.cpp
  create mode 100644 runtime/darwin/guest_locale.hpp
  create mode 100644 tests/test_darwin/guest_locale_test.cpp
 
 diff --git a/android-app/CMakeLists.txt b/android-app/CMakeLists.txt
-index 69b7407..3a96a01 100644
+index 2bc8558..3bb8ff3 100644
 --- a/android-app/CMakeLists.txt
 +++ b/android-app/CMakeLists.txt
-@@ -44,6 +44,7 @@ add_library(machlator SHARED
-     "${RUNTIME_DIR}/darwin/darwin_crt.cpp"
+@@ -49,6 +49,7 @@ add_library(machlator SHARED
+     "${RUNTIME_DIR}/darwin/darwin_sqlite.cpp"
      "${RUNTIME_DIR}/darwin/darwin_tsd.cpp"
      "${RUNTIME_DIR}/darwin/freed_memory.cpp"
 +    "${RUNTIME_DIR}/darwin/guest_locale.cpp"
@@ -37,18 +37,18 @@ index 69b7407..3a96a01 100644
      "${RUNTIME_DIR}/darwin/darwin_commoncrypto.cpp"
      "${RUNTIME_DIR}/darwin/darwin_libsystem_ext.cpp"
 diff --git a/runtime/darwin/darwin_crt.cpp b/runtime/darwin/darwin_crt.cpp
-index e85ff43..3b3b0c0 100644
+index b293b07..0a10b9b 100644
 --- a/runtime/darwin/darwin_crt.cpp
 +++ b/runtime/darwin/darwin_crt.cpp
-@@ -3,6 +3,7 @@
- #include "darwin_libsystem_ext.hpp"
+@@ -5,6 +5,7 @@
  #include "darwin_tsd.hpp"
+ #include "darwin_va.hpp"
  #include "freed_memory.hpp"
 +#include "guest_locale.hpp"
  #include "guest_pthread.hpp"
  #include "sd_reads.hpp"
  #include "thread_policy.hpp"
-@@ -1405,7 +1406,10 @@ size_t mac_iconv(MacIconv& m, char** in, size_t* inleft, char** out, size_t* out
+@@ -1485,7 +1486,10 @@ size_t mac_iconv(MacIconv& m, char** in, size_t* inleft, char** out, size_t* out
  
  // iconv: Bionic's (UTF-8 / 16 / 32, UCS-2 / 4, ASCII, Latin-1) plus UTF-8-MAC above; iconv_t is an opaque pointer in
  // both. A code set Bionic does not know is logged with its pair; errno values (EILSEQ 84 -> 92) are translated.
@@ -60,7 +60,7 @@ index e85ff43..3b3b0c0 100644
      const bool to_mac = is_utf8_mac(to), from_mac = is_utf8_mac(from);
      if (to_mac || from_mac) {
          auto* m = new MacIconv();
-@@ -1993,8 +1997,11 @@ void register_darwin_symbols(
+@@ -2090,8 +2094,10 @@ void register_darwin_symbols(
      reg("_wmemset", &std::wmemset);
      reg("_ldiv", +[](long a, long b) -> std::ldiv_t { return std::ldiv(a, b); });
      reg("_fnmatch", &fnmatch);
@@ -69,12 +69,11 @@ index e85ff43..3b3b0c0 100644
 +    init_guest_locale();
 +    reg("_setlocale", errno_synced<&guest_setlocale, Fails::kNull>);
 +    reg("_newlocale", errno_synced<&guest_newlocale, Fails::kNull>);
-+    reg("_uselocale", errno_synced<&uselocale, Fails::kNull>);
 +    reg("_duplocale", errno_synced<&duplocale, Fails::kNull>);
      reg("_freelocale", &freelocale);
+     reg("_uselocale", &uselocale);  // LC_GLOBAL_LOCALE is -1 in both systems
      reg("_localeconv", &localeconv);
-     reg("_abort", &std::abort);
-@@ -2258,6 +2265,8 @@ void register_darwin_symbols(
+@@ -2409,6 +2415,8 @@ void register_darwin_symbols(
      reg("_mbrtowc", errno_synced<&std::mbrtowc, Fails::kErrnoSet>);
      reg("_mbsrtowcs", +[](wchar_t* d, const char** s, size_t n, mbstate_t* ps) -> size_t { return std::mbsrtowcs(d, s, n, ps); });
      reg("_wcsrtombs", +[](char* d, const wchar_t** s, size_t n, mbstate_t* ps) -> size_t { return std::wcsrtombs(d, s, n, ps); });
@@ -298,7 +297,7 @@ index 0000000..fe0197d
 +
 +}  // namespace machlator::darwin
 diff --git a/runtime/darwin/libcxx_wide.cpp b/runtime/darwin/libcxx_wide.cpp
-index f489714..0392c0c 100644
+index 5445b36..e5f668e 100644
 --- a/runtime/darwin/libcxx_wide.cpp
 +++ b/runtime/darwin/libcxx_wide.cpp
 @@ -35,6 +35,7 @@
@@ -499,10 +498,10 @@ index 0000000..58e5b4d
 +    return g_failed != 0;
 +}
 diff --git a/tests/test_darwin/run_darwin_test.py b/tests/test_darwin/run_darwin_test.py
-index 0cef54c..493f849 100644
+index df054ae..12a4464 100644
 --- a/tests/test_darwin/run_darwin_test.py
 +++ b/tests/test_darwin/run_darwin_test.py
-@@ -64,6 +64,7 @@ def main() -> int:
+@@ -65,6 +65,7 @@ def main() -> int:
          ROOT / "runtime" / "darwin" / "darwin_crt.cpp",
          ROOT / "runtime" / "darwin" / "darwin_tsd.cpp",
          ROOT / "runtime" / "darwin" / "freed_memory.cpp",
@@ -523,10 +522,10 @@ index b4a6574..f0e792e 100644
      files = " ".join(f"'{wsl_path(Path(a))}'" for a in sys.argv[1:])
      script = (f"d=$(mktemp -d) && cp '{wsl_path(host)}' '{wsl_path(guest)}' $d/ && chmod +x $d/host && "
 diff --git a/tests/test_objc/run_objc_test.py b/tests/test_objc/run_objc_test.py
-index 72fcf99..597ea63 100644
+index fd03bfb..c9c2c8d 100644
 --- a/tests/test_objc/run_objc_test.py
 +++ b/tests/test_objc/run_objc_test.py
-@@ -64,6 +64,7 @@ def main() -> int:
+@@ -65,6 +65,7 @@ def main() -> int:
          ROOT / "runtime" / "darwin" / "darwin_crt.cpp",
          ROOT / "runtime" / "darwin" / "darwin_tsd.cpp",
          ROOT / "runtime" / "darwin" / "freed_memory.cpp",
