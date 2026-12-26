@@ -8,3 +8,6 @@ move between the two queues as they are.
 - `patches/0001-darwin-translate-macOS-locale-categories-and-keep-wi.patch`
   source: this repository (maxjivi05)
   upstream: not submitted yet
+- `patches/0002-objc-fast-allocation-uses-the-class-s-own-alloc.patch`
+  source: this repository (maxjivi05)
+  upstream: not submitted yet

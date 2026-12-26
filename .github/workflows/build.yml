@@ -88,6 +88,15 @@ jobs:
             echo "no guest locale test at this ref"
           fi
 
+      - name: Fast allocation builds the runtime's own classes
+        working-directory: src
+        run: |
+          if [ -f tests/test_objc/run_objc_host_alloc_test.py ]; then
+            python3 tests/test_objc/run_objc_host_alloc_test.py
+          else
+            echo "no allocation test at this ref"
+          fi
+
       - name: Steam Cloud sync between two devices (stand-in Steam client)
         working-directory: src
         run: |
