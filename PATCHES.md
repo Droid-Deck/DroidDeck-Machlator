@@ -14,3 +14,6 @@ move between the two queues as they are.
 - `patches/0003-linux-give-a-connected-controller-to-games-whose-sup.patch`
   source: this repository (maxjivi05)
   upstream: not submitted yet
+- `patches/0004-linux-let-the-game-see-the-pointer-before-a-touch-cl.patch`
+  source: this repository (maxjivi05)
+  upstream: not submitted yet
