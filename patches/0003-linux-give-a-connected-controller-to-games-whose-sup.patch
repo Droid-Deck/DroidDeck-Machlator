@@ -1,0 +1,128 @@
+From ddb804c74ad86dfef7621e18770cbec113135811 Mon Sep 17 00:00:00 2001
+From: maxjivi05 <maxjividen@gmail.com>
+Date: Sat, 26 Dec 2026 09:16:01 -0500
+Subject: [PATCH] linux: give a connected controller to games whose support is
+ switched on
+
+Some games contain controller support that their Mac build does not offer.
+Their profile connects it when it is asked to (set_own_gamepad), and on
+Android the player asks for it in the panel. The Linux host has no panel and
+never asked, so the game read no controller at all while the runtime had one.
+
+The host now asks when a controller is opened and takes it back when it is
+gone. Without a controller the game stays as it is, for mouse and keyboard.
+---
+ linux/host/host_input.cpp | 11 +++++++----
+ linux/host/host_input.hpp |  6 +++++-
+ linux/host/host_main.cpp  |  5 +++--
+ 3 files changed, 15 insertions(+), 7 deletions(-)
+
+diff --git a/linux/host/host_input.cpp b/linux/host/host_input.cpp
+index 25c304b..b93dd9c 100644
+--- a/linux/host/host_input.cpp
++++ b/linux/host/host_input.cpp
+@@ -14,6 +14,7 @@
+ #include <thread>
+ 
+ #include "frameworks/frameworks_core.hpp"
++#include "game/game_profile.hpp"
+ 
+ namespace machlator::linux_host {
+ namespace {
+@@ -473,7 +474,7 @@ void rumble(int left, int right, int duration_ms) {
+     }
+ }
+ 
+-void gamepad_loop() {
++void gamepad_loop(game::GameProfile* profile) {
+     // SDL button index -> VirtualGamepadButton.
+     static const int kMap[][2] = {
+         {0, fw::kVgpA}, {1, fw::kVgpB}, {2, fw::kVgpX}, {3, fw::kVgpY},
+@@ -491,6 +492,7 @@ void gamepad_loop() {
+             std::lock_guard lock(g_pad_mtx);
+             g_sdl.GameControllerClose(g_pad);
+             g_pad = nullptr;
++            if (profile) profile->set_own_gamepad(false);
+         }
+         if (!g_pad && now >= next_scan) {
+             next_scan = now + std::chrono::seconds(1);
+@@ -500,6 +502,7 @@ void gamepad_loop() {
+                 std::lock_guard lock(g_pad_mtx);
+                 g_pad = pad;
+             }
++            if (g_pad && profile) profile->set_own_gamepad(true);
+         }
+         fw::VirtualGamepadState st{};
+         if (g_pad) {
+@@ -524,19 +527,19 @@ void gamepad_loop() {
+ 
+ }  // namespace
+ 
+-void start_gamepad_thread() {
++void start_gamepad_thread(game::GameProfile* profile) {
+     if (!load_sdl(g_sdl)) {
+         std::fprintf(stderr, "machlator: libSDL2-2.0.so.0 not found: no controller input\n");
+         return;
+     }
+-    std::thread([] {
++    std::thread([profile] {
+         // SDL's events are pumped by the thread that started it.
+         if (g_sdl.Init(kSdlInitGameController | kSdlInitEvents) != 0) {
+             std::fprintf(stderr, "machlator: SDL_Init(GAMECONTROLLER) failed: no controller input\n");
+             return;
+         }
+         fw::set_haptics_sink(rumble);
+-        gamepad_loop();
++        gamepad_loop(profile);
+     }).detach();
+ }
+ 
+diff --git a/linux/host/host_input.hpp b/linux/host/host_input.hpp
+index b717b8c..0684504 100644
+--- a/linux/host/host_input.hpp
++++ b/linux/host/host_input.hpp
+@@ -6,6 +6,10 @@
+ 
+ #include "core/host_window.hpp"
+ 
++namespace machlator::game {
++class GameProfile;
++}
++
+ namespace machlator::linux_host {
+ 
+ // The game's X11 window (through xcb) and its keyboard / mouse input. Under gamescope it is shown full screen as the
+@@ -51,6 +55,6 @@ private:
+ };
+ 
+ // Controllers through SDL2's game controller API (opened at run time; without it there is no controller input).
+-void start_gamepad_thread();
++void start_gamepad_thread(game::GameProfile* profile);
+ 
+ }  // namespace machlator::linux_host
+diff --git a/linux/host/host_main.cpp b/linux/host/host_main.cpp
+index f1ddc6d..9980c5c 100644
+--- a/linux/host/host_main.cpp
++++ b/linux/host/host_main.cpp
+@@ -305,7 +305,8 @@ int main(int argc, char** argv) {
+     // launcher, so hand the rate reported by HostWindow::refresh_hz() to the frameworks. Otherwise DisplayConfig's
+     // refresh_hz stays at its 60 Hz default and the game (CVDisplayLink / NSScreen / CGDisplayMode) runs at 60 Hz.
+     machlator::frameworks::set_screen_rate(cfg.display_hz);
+-    if (machlator::game::GameProfile* p = machlator::game::find_profile(id)) cfg.profile_id = p->id();
++    machlator::game::GameProfile* profile = machlator::game::find_profile(id);
++    if (profile) cfg.profile_id = profile->id();
+     // Steam's HDR switch still decides: with it off, gamescope offers no HDR10 surface.
+     cfg.hdr_output = read_display_hdr();
+     if (!opt.game_args.empty()) machlator::game::set_store_args(opt.game_args);
+@@ -360,7 +361,7 @@ int main(int argc, char** argv) {
+     }
+ 
+     window.start_input_thread();
+-    start_gamepad_thread();
++    start_gamepad_thread(profile);
+     machlator::linux_host::init_host_net();
+     machlator::linux_host::cloud_pull(data_dir);
+     machlator::game::set_game_end_hook(&machlator::linux_host::cloud_push);
+-- 
+2.43.0
+

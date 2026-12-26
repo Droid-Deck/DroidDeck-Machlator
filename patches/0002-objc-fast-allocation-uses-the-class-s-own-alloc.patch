@@ -1,0 +1,205 @@
+From ff0725606763f97adccd39e882993a71c3469afb Mon Sep 17 00:00:00 2001
+From: maxjivi05 <maxjividen@gmail.com>
+Date: Sat, 26 Dec 2026 09:01:48 -0500
+Subject: [PATCH] objc: fast allocation uses the class's own +alloc
+
+objc_alloc, objc_alloc_init, objc_allocWithZone and +new only sent +alloc
+for a game's own classes. For the runtime's classes with a C++ body behind
+them (attributed strings, fonts, colours, scanners, sets and others) they
+returned a plain zeroed object without that body, and the first method that
+used it crashed. They now call the +alloc the runtime registered for the
+class or its closest ancestor.
+---
+ runtime/objc/objc_runtime.cpp               | 12 +++-
+ runtime/objc/objc_runtime.hpp               |  1 +
+ tests/test_objc/objc_host_alloc_test.cpp    | 66 +++++++++++++++++++++
+ tests/test_objc/run_objc_host_alloc_test.py | 48 +++++++++++++++
+ 4 files changed, 126 insertions(+), 1 deletion(-)
+ create mode 100644 tests/test_objc/objc_host_alloc_test.cpp
+ create mode 100644 tests/test_objc/run_objc_host_alloc_test.py
+
+diff --git a/runtime/objc/objc_runtime.cpp b/runtime/objc/objc_runtime.cpp
+index 09a5af2..40d7f2b 100644
+--- a/runtime/objc/objc_runtime.cpp
++++ b/runtime/objc/objc_runtime.cpp
+@@ -701,6 +701,7 @@ void register_class_method(ObjcClass* cls, const char* sel_name, IMP imp) {
+     {
+         std::lock_guard lock(g_objc_mtx);
+         cls->isa->methods[s] = imp;
++        if (cls != g_ns_object_class && std::strcmp(sel_name, "alloc") == 0) cls->host_alloc = imp;
+     }
+     imp_cache_invalidate();
+ }
+@@ -2501,6 +2502,13 @@ bool sends_alloc(ObjcClass* norm) {
+     return norm && (norm->custom_alloc || norm->custom_alloc_with_zone) &&
+            (norm->game_memory || g_lifecycle.load(std::memory_order_relaxed));
+ }
++ObjcObject* host_alloc(ObjcClass* cls, ObjcClass* norm) {
++    if (norm && norm->from_game) return nullptr;
++    for (const ObjcClass* c = norm; c; c = c->superclass) {
++        if (c->host_alloc) return reinterpret_cast<ObjcObject* (*)(ObjcClass*, SEL)>(c->host_alloc)(cls, register_selector("alloc"));
++    }
++    return nullptr;
++}
+ ObjcObject* ns_init(ObjcObject* self, SEL) { return self; }
+ // +new is +alloc then -init sent to the instance: a class's own -init (MTLRenderPassDescriptor's makes its attachment
+ // objects) must run. Calling NSObject's -init directly left such instances half-built (Lies of P's render pass pool
+@@ -2509,7 +2517,8 @@ ObjcObject* ns_new(ObjcClass* cls, SEL s) {
+     static const SEL s_init = register_selector("init");
+     static const SEL s_alloc = register_selector("alloc");
+     ObjcClass* norm = normalize_class(cls);
+-    void* obj = sends_alloc(norm) ? mlr_objc_msgSend(cls, s_alloc) : ns_alloc(cls, s);
++    void* obj = sends_alloc(norm) ? mlr_objc_msgSend(cls, s_alloc) : host_alloc(cls, norm);
++    if (!obj) obj = ns_alloc(cls, s);
+     return static_cast<ObjcObject*>(mlr_objc_msgSend(obj, s_init));
+ }
+ ObjcObject* ns_retain(ObjcObject* self, SEL) { retain_object(self); return self; }
+@@ -2651,6 +2660,7 @@ void* rt_objc_alloc(ObjcClass* cls) {
+         static const SEL s_alloc = register_selector("alloc");
+         return mlr_objc_msgSend(cls, s_alloc);
+     }
++    if (ObjcObject* obj = host_alloc(cls, norm)) return obj;
+     return alloc_object(norm, norm ? norm->instance_size : sizeof(ObjcObject));
+ }
+ void* rt_objc_alloc_init(ObjcClass* cls) {
+diff --git a/runtime/objc/objc_runtime.hpp b/runtime/objc/objc_runtime.hpp
+index 7acfff7..0a18c0f 100644
+--- a/runtime/objc/objc_runtime.hpp
++++ b/runtime/objc/objc_runtime.hpp
+@@ -91,6 +91,7 @@ struct ObjcClass {
+     // cycle on, objc_alloc / +alloc / +new send them as objc4 does.
+     bool custom_alloc = false;
+     bool custom_alloc_with_zone = false;
++    IMP host_alloc = nullptr;
+     bool from_game = false;  // registered from a game image (register_macho_objc_metadata)
+     bool game_memory = false;  // its instances lie in memory of the game's own allocator (add_game_memory_root)
+     // True only between objc_allocateClassPair and objc_registerClassPair: the window in which class_addIvar is allowed.
+diff --git a/tests/test_objc/objc_host_alloc_test.cpp b/tests/test_objc/objc_host_alloc_test.cpp
+new file mode 100644
+index 0000000..87cb1ec
+--- /dev/null
++++ b/tests/test_objc/objc_host_alloc_test.cpp
+@@ -0,0 +1,66 @@
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <string>
++
++#include "runtime/loader/symbol_resolver.hpp"
++#include "runtime/objc/objc_runtime.hpp"
++
++namespace objc = machlator::objc;
++
++static std::map<std::string, void*> g_symbols;
++namespace machlator::loader {
++SymbolResolver::~SymbolResolver() = default;
++void SymbolResolver::register_host_library_symbol(const std::string&, const std::string& name, void* ptr) { g_symbols[name] = ptr; }
++}
++
++struct TextObj : objc::ObjcObject {
++    std::string text = "a text that is too long for the string's own room";
++};
++
++static int g_failed = 0;
++static void check(bool ok, const char* what) {
++    if (ok) return;
++    ++g_failed;
++    std::fprintf(stderr, "FAIL: %s\n", what);
++}
++
++static bool is_text(void* obj) { return obj && static_cast<TextObj*>(obj)->text == TextObj().text; }
++
++int main() {
++    machlator::loader::SymbolResolver resolver;
++    objc::register_objc_runtime(resolver);
++    using Alloc = void* (*)(objc::ObjcClass*);
++    const auto alloc = reinterpret_cast<Alloc>(g_symbols["_objc_alloc"]);
++    const auto alloc_zone = reinterpret_cast<Alloc>(g_symbols["_objc_allocWithZone"]);
++    check(alloc && alloc_zone, "the allocation functions are registered");
++    if (!alloc || !alloc_zone) return 1;
++
++    objc::ObjcClass* const root = objc::lookup_class("NSObject");
++    objc::ObjcClass* const text = objc::register_class("HostAllocText", root, sizeof(objc::ObjcObject));
++    objc::ObjcClass* const mutable_text = objc::register_class("HostAllocMutableText", text, sizeof(objc::ObjcObject));
++    objc::ObjcClass* const plain = objc::register_class("HostAllocPlain", root, sizeof(objc::ObjcObject));
++    objc::register_class_method(text, "alloc", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
++        return objc::make_object<TextObj>(c);
++    }));
++
++    for (Alloc make : {alloc, alloc_zone}) {
++        void* const a = make(text);
++        check(is_text(a), "a class with its own allocator gets a built object");
++        void* const b = make(mutable_text);
++        check(is_text(b) && objc::object_class(b) == mutable_text, "a class below it does too, as itself");
++        void* const c = make(plain);
++        check(c && objc::object_class(c) == plain, "another class is allocated as before");
++        for (void* o : {a, b, c}) objc::release_object(static_cast<objc::ObjcObject*>(o));
++    }
++
++    objc::ObjcClass* const game = objc::register_class("HostAllocGame", text, sizeof(objc::ObjcObject) + 64);
++    game->from_game = true;
++    void* const own = alloc(game);
++    const unsigned char zero[64] = {};
++    check(own && std::memcmp(static_cast<char*>(own) + sizeof(objc::ObjcObject), zero, sizeof zero) == 0,
++          "a game's class keeps its fields to itself");
++
++    std::printf("host alloc: %d failed\n", g_failed);
++    return g_failed ? 1 : 0;
++}
+diff --git a/tests/test_objc/run_objc_host_alloc_test.py b/tests/test_objc/run_objc_host_alloc_test.py
+new file mode 100644
+index 0000000..f89e0c7
+--- /dev/null
++++ b/tests/test_objc/run_objc_host_alloc_test.py
+@@ -0,0 +1,48 @@
++#!/usr/bin/env python3
++"""Builds tests/test_objc/objc_host_alloc_test.cpp with the ObjC runtime alone and runs it here.
++
++    python3 tests/test_objc/run_objc_host_alloc_test.py
++"""
++
++from __future__ import annotations
++
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[2]
++SOURCES = [
++    "tests/test_objc/objc_host_alloc_test.cpp",
++    "tests/test_objc/objc_owed_pc_stubs.cpp",
++    "runtime/objc/objc_runtime.cpp",
++    "runtime/core/logger.cpp",
++]
++
++
++def compiler() -> str:
++    for candidate in (os.environ.get("CXX"), "clang++", "clang++-18", "g++"):
++        if candidate and shutil.which(candidate):
++            return candidate
++    raise SystemExit("no C++ compiler found (set CXX)")
++
++
++def main() -> int:
++    if sys.platform == "win32":  # the runtime needs a POSIX system: g++ of WSL, as run_objc_owed_test.py
++        root = f"/mnt/{ROOT.drive[0].lower()}{ROOT.as_posix()[2:]}"
++        out = "/tmp/mlr_objc_host_alloc_test"
++        return subprocess.call(["wsl", "-e", "bash", "-c", f"g++ -std=c++20 -O1 -g -w -pthread -I{root} " +
++                                " ".join(f"{root}/{s}" for s in SOURCES) + f" -o {out} && {out}"])
++    exe = Path(tempfile.gettempdir()) / "mlr_objc_host_alloc_test"
++    cmd = [compiler(), "-std=c++20", "-O1", "-g", "-I", str(ROOT)]
++    cmd += [str(ROOT / s) for s in SOURCES]
++    cmd += ["-o", str(exe), "-lpthread"]
++    print(" ".join(cmd))
++    subprocess.check_call(cmd)
++    return subprocess.call([str(exe)])
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+-- 
+2.43.0
+

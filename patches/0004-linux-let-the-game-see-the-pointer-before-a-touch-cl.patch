@@ -1,0 +1,305 @@
+From e99e7b366cbabb4d849dd4f8de2c940c0fb44528 Mon Sep 17 00:00:00 2001
+From: maxjivi05 <maxjividen@gmail.com>
+Date: Sat, 26 Dec 2026 09:32:16 -0500
+Subject: [PATCH] linux: let the game see the pointer before a touch clicks
+
+A touch moved the pointer and pressed the button in the same moment. Menus that only accept a click on the entry the pointer is over never saw it there. The press now follows 80 ms after the touch, as on Android, and a quick tap is held for 40 ms.
+---
+ linux/host/host_input.cpp                     | 39 +++++---
+ linux/host/host_input.hpp                     |  2 -
+ linux/host/touch_click.hpp                    | 89 +++++++++++++++++++
+ tests/test_linux_host/run_touch_click_test.py | 15 ++++
+ tests/test_linux_host/touch_click_test.cpp    | 76 ++++++++++++++++
+ 5 files changed, 205 insertions(+), 16 deletions(-)
+ create mode 100644 linux/host/touch_click.hpp
+ create mode 100644 tests/test_linux_host/run_touch_click_test.py
+ create mode 100644 tests/test_linux_host/touch_click_test.cpp
+
+diff --git a/linux/host/host_input.cpp b/linux/host/host_input.cpp
+index b93dd9c..995af47 100644
+--- a/linux/host/host_input.cpp
++++ b/linux/host/host_input.cpp
+@@ -1,6 +1,8 @@
+ #include "host_input.hpp"
++#include "touch_click.hpp"
+ 
+ #include <dlfcn.h>
++#include <poll.h>
+ #include <unistd.h>
+ #include <xcb/xcb.h>
+ #include <xcb/xinput.h>
+@@ -275,12 +277,27 @@ void HostWindow::start_input_thread() {
+     std::thread([this] { input_loop(); }).detach();
+ }
+ 
++static xcb_generic_event_t* next_event(xcb_connection_t* c, TouchClick& touch) {
++    while (touch.waiting()) {
++        const auto now = std::chrono::steady_clock::now();
++        touch.tick(now);
++        if (auto* ev = xcb_poll_for_event(c)) return ev;
++        if (xcb_connection_has_error(c)) return nullptr;
++        if (!touch.waiting()) break;
++        const auto left = std::chrono::ceil<std::chrono::milliseconds>(touch.due() - now);
++        pollfd ready{xcb_get_file_descriptor(c), POLLIN, 0};
++        poll(&ready, 1, static_cast<int>(left.count()));
++    }
++    return xcb_wait_for_event(c);
++}
++
+ void HostWindow::input_loop() {
+     auto* c = static_cast<xcb_connection_t*>(native_.xcb_connection);
+     int last_x = -1, last_y = -1;
+     xcb_generic_event_t* pending = nullptr;
++    TouchClick touch(fw::push_mouse_move_absolute, [](bool down) { fw::push_mouse_button(fw::kMouseLeft, down); });
+     for (;;) {
+-        xcb_generic_event_t* ev = pending ? pending : xcb_wait_for_event(c);
++        xcb_generic_event_t* ev = pending ? pending : next_event(c, touch);
+         pending = nullptr;
+         if (!ev) break;
+         switch (ev->response_type & 0x7F) {
+@@ -358,24 +375,18 @@ void HostWindow::input_loop() {
+             }
+             case XCB_GE_GENERIC: {
+                 // The first finger is the mouse, as the Android launcher does it: it moves the pointer to where it
+-                // touches and holds the left button until it lifts. Other fingers are ignored.
++                // touches, presses the left button a moment later and holds it until it lifts, so the game sees the
++                // pointer there before the click. Other fingers are ignored.
+                 auto* ge = reinterpret_cast<xcb_ge_generic_event_t*>(ev);
+                 if (xi_opcode_ < 0 || ge->extension != xi_opcode_) break;
+                 auto* t = reinterpret_cast<xcb_input_touch_begin_event_t*>(ev);
+                 const float nx = static_cast<float>(t->event_x) / 65536.0f / static_cast<float>(width_);
+                 const float ny = static_cast<float>(t->event_y) / 65536.0f / static_cast<float>(height_);
+-                if (ge->event_type == XCB_INPUT_TOUCH_BEGIN && !touch_down_) {
+-                    touch_down_ = true;
+-                    touch_id_ = t->detail;
+-                    fw::push_mouse_move_absolute(nx, ny);
+-                    fw::push_mouse_button(fw::kMouseLeft, true);
+-                } else if (touch_down_ && t->detail == touch_id_) {
+-                    fw::push_mouse_move_absolute(nx, ny);
+-                    if (ge->event_type == XCB_INPUT_TOUCH_END) {
+-                        fw::push_mouse_button(fw::kMouseLeft, false);
+-                        touch_down_ = false;
+-                    }
+-                }
++                const auto now = std::chrono::steady_clock::now();
++                touch.tick(now);
++                if (ge->event_type == XCB_INPUT_TOUCH_BEGIN) touch.down(t->detail, nx, ny, now);
++                else if (ge->event_type == XCB_INPUT_TOUCH_END) touch.up(t->detail, nx, ny);
++                else touch.move(t->detail, nx, ny);
+                 break;
+             }
+             case XCB_FOCUS_IN: fw::set_app_focused(true); break;
+diff --git a/linux/host/host_input.hpp b/linux/host/host_input.hpp
+index 0684504..25b3be0 100644
+--- a/linux/host/host_input.hpp
++++ b/linux/host/host_input.hpp
+@@ -41,8 +41,6 @@ private:
+     float refresh_hz_ = 60.0f;
+     uint32_t delete_atom_ = 0;
+     int xi_opcode_ = -1;  // XInput's major opcode once touch events are selected, else -1
+-    bool touch_down_ = false;
+-    uint32_t touch_id_ = 0;
+     // Frame rate limit (gamescope GAMESCOPE_FPS_LIMIT / MLR_FPS_LIMIT).
+     std::atomic<uint32_t> fps_limit_{0};
+     bool fps_limit_locked_ = false;  // MLR_FPS_LIMIT: the root property is not watched
+diff --git a/linux/host/touch_click.hpp b/linux/host/touch_click.hpp
+new file mode 100644
+index 0000000..1311663
+--- /dev/null
++++ b/linux/host/touch_click.hpp
+@@ -0,0 +1,89 @@
++#pragma once
++
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <functional>
++#include <utility>
++
++namespace machlator::linux_host {
++
++class TouchClick {
++public:
++    using Time = std::chrono::steady_clock::time_point;
++    static constexpr std::chrono::milliseconds kHover{80};
++    static constexpr std::chrono::milliseconds kPress{40};
++    static constexpr float kSlip = 0.02f;
++
++    TouchClick(std::function<void(float, float)> move, std::function<void(bool)> button)
++        : move_(std::move(move)), button_(std::move(button)) {}
++
++    bool waiting() const { return state_ == State::hover || state_ == State::release; }
++    Time due() const { return due_; }
++
++    void down(uint32_t id, float x, float y, Time now) {
++        if (state_ != State::idle && !lifted_) return;
++        finish();
++        id_ = id;
++        x_ = x;
++        y_ = y;
++        lifted_ = false;
++        state_ = State::hover;
++        due_ = now + kHover;
++        move_(x, y);
++    }
++
++    void move(uint32_t id, float x, float y) {
++        if (state_ == State::idle || lifted_ || id != id_) return;
++        if (state_ == State::hover) {
++            if (std::hypot(x - x_, y - y_) <= kSlip) return;
++            press();
++        }
++        move_(x, y);
++    }
++
++    void up(uint32_t id, float x, float y) {
++        if (state_ == State::idle || lifted_ || id != id_) return;
++        move(id, x, y);
++        lifted_ = true;
++        if (state_ == State::held) release();
++    }
++
++    void tick(Time now) {
++        if (!waiting() || now < due_) return;
++        if (state_ == State::release) {
++            release();
++            return;
++        }
++        press();
++        if (!lifted_) return;
++        state_ = State::release;
++        due_ = now + kPress;
++    }
++
++private:
++    enum class State { idle, hover, held, release };
++
++    void press() {
++        state_ = State::held;
++        button_(true);
++    }
++    void release() {
++        state_ = State::idle;
++        button_(false);
++    }
++    void finish() {
++        if (state_ == State::hover) press();
++        if (state_ != State::idle) release();
++    }
++
++    std::function<void(float, float)> move_;
++    std::function<void(bool)> button_;
++    State state_ = State::idle;
++    uint32_t id_ = 0;
++    float x_ = 0.0f, y_ = 0.0f;
++    bool lifted_ = false;
++    Time due_{};
++};
++
++}  // namespace machlator::linux_host
+diff --git a/tests/test_linux_host/run_touch_click_test.py b/tests/test_linux_host/run_touch_click_test.py
+new file mode 100644
+index 0000000..9f2790c
+--- /dev/null
++++ b/tests/test_linux_host/run_touch_click_test.py
+@@ -0,0 +1,15 @@
++#!/usr/bin/env python3
++import os
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++here = Path(__file__).resolve().parent
++root = here.parents[1]
++
++with tempfile.TemporaryDirectory() as tmp:
++    program = Path(tmp) / "touch_click_test"
++    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-Wall", "-Wextra", "-Werror", f"-I{root / 'linux/host'}",
++                    str(here / "touch_click_test.cpp"), "-o", str(program)], check=True)
++    sys.exit(subprocess.run([str(program)]).returncode)
+diff --git a/tests/test_linux_host/touch_click_test.cpp b/tests/test_linux_host/touch_click_test.cpp
+new file mode 100644
+index 0000000..359c0dc
+--- /dev/null
++++ b/tests/test_linux_host/touch_click_test.cpp
+@@ -0,0 +1,76 @@
++#include <cstdio>
++#include <string>
++
++#include "touch_click.hpp"
++
++using machlator::linux_host::TouchClick;
++using std::chrono::milliseconds;
++
++static int failures = 0;
++
++struct Run {
++    std::string log;
++    TouchClick::Time start{};
++    TouchClick touch{[this](float x, float) { log += "m" + std::to_string(static_cast<int>(x * 100 + 0.5f)) + " "; },
++                     [this](bool down) { log += down ? "D " : "U "; }};
++    TouchClick::Time at(int ms) const { return start + milliseconds(ms); }
++    void expect(const char* name, const char* wanted) {
++        if (log == wanted) return;
++        std::printf("%s: '%s' instead of '%s'\n", name, log.c_str(), wanted);
++        ++failures;
++    }
++};
++
++int main() {
++    {
++        Run r;
++        r.touch.down(1, 0.5f, 0.5f, r.at(0));
++        r.touch.tick(r.at(79));
++        r.expect("the pointer arrives first", "m50 ");
++        r.touch.tick(r.at(80));
++        r.expect("the press follows", "m50 D ");
++        r.touch.move(1, 0.6f, 0.5f);
++        r.touch.up(1, 0.7f, 0.5f);
++        r.expect("the lift releases", "m50 D m60 m70 U ");
++        if (r.touch.waiting()) ++failures;
++    }
++    {
++        Run r;
++        r.touch.down(1, 0.5f, 0.5f, r.at(0));
++        r.touch.up(1, 0.5f, 0.5f);
++        r.touch.tick(r.at(40));
++        r.expect("a quick tap still waits", "m50 ");
++        r.touch.tick(r.at(80));
++        r.touch.tick(r.at(119));
++        r.expect("a quick tap is held", "m50 D ");
++        r.touch.tick(r.at(120));
++        r.expect("a quick tap clicks once", "m50 D U ");
++    }
++    {
++        Run r;
++        r.touch.down(1, 0.5f, 0.5f, r.at(0));
++        r.touch.move(1, 0.51f, 0.5f);
++        r.expect("a finger that settles does not press", "m50 ");
++        r.touch.move(1, 0.6f, 0.5f);
++        r.expect("a drag starts where it touched", "m50 D m60 ");
++    }
++    {
++        Run r;
++        r.touch.down(1, 0.5f, 0.5f, r.at(0));
++        r.touch.down(2, 0.1f, 0.5f, r.at(10));
++        r.touch.up(2, 0.1f, 0.5f);
++        r.touch.tick(r.at(80));
++        r.touch.up(1, 0.5f, 0.5f);
++        r.expect("other fingers are ignored", "m50 D m50 U ");
++    }
++    {
++        Run r;
++        r.touch.down(1, 0.5f, 0.5f, r.at(0));
++        r.touch.up(1, 0.5f, 0.5f);
++        r.touch.down(2, 0.2f, 0.5f, r.at(50));
++        r.touch.tick(r.at(130));
++        r.expect("a second tap completes the first", "m50 D U m20 D ");
++    }
++    std::printf("%s\n", failures ? "FAILED" : "OK");
++    return failures != 0;
++}
+-- 
+2.43.0
+
